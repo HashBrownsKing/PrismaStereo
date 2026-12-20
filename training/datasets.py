@@ -290,8 +290,10 @@ class SceneFlowDataset(Dataset):
         if not root.exists():
             return
 
-        # Walk both root/driving and root/monkaa (or flat frames_cleanpass & disparity)
-        for sub_root in [root, root / "driving", root / "monkaa"]:
+        # Walk root and any child directories (handles Driving/driving, Monkaa/monkaa, FlyingThings3D)
+        sub_roots = [root] + [p for p in sorted(root.iterdir()) if p.is_dir()]
+        seen_left = set()
+        for sub_root in sub_roots:
             rgb_root = sub_root / "frames_cleanpass"
             disp_root = sub_root / "disparity"
             if not (rgb_root.exists() and disp_root.exists()):
@@ -311,9 +313,12 @@ class SceneFlowDataset(Dataset):
                     if not fname.lower().endswith((".png", ".webp", ".jpg")):
                         continue
                     l_p = dp / fname
+                    if l_p in seen_left:
+                        continue
                     r_p = right_dir / fname
                     d_p = disp_dir / (Path(fname).stem + ".pfm")
                     if r_p.exists() and d_p.exists():
+                        seen_left.add(l_p)
                         self.samples.append((l_p, r_p, d_p))
 
     def __len__(self) -> int:

@@ -1,95 +1,101 @@
 #!/usr/bin/env bash
-# Direct server-side dataset downloader for 3090 (/mnt/sda1/liushubin/datasets).
-# Strictly downloads directly on the GPU server (NEVER via SSH jump host).
-# Deletes each compressed archive immediately after verified extraction to save disk space.
+# High-speed domestic mirror (hf-mirror.com) 16-thread parallel dataset downloader for 3090.
+# Runs 100% directly on the 3090 server (ZERO SSH jump-host traffic).
+# Deletes archives immediately after verified extraction to keep /mnt/sda1 disk clean.
 
 set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PYTHON="${PYTHON:-/mnt/sda1/conda-envs/py39/bin/python}"
+WORKERS="${HF_WORKERS:-16}"
 
 DATA_ROOT="${1:-/mnt/sda1/liushubin/datasets}"
 VKITTI_DIR="${DATA_ROOT}/vkitti2"
 SF_DIR="${DATA_ROOT}/sceneflow"
-mkdir -p "${VKITTI_DIR}" "${SF_DIR}/driving" "${SF_DIR}/monkaa"
+mkdir -p "${VKITTI_DIR}" "${SF_DIR}"
 
-dl_and_extract() {
+fast_dl() {
     local url="$1"
-    local archive="$2"
-    local dest_dir="$3"
-    local marker="$4"
-    local tar_flags="$5"
-
-    if [ -f "${marker}" ]; then
-        echo "[SKIP] Already extracted: ${marker}"
-        return 0
+    local out_file="$2"
+    local fallback="${3:-}"
+    if [ -n "${fallback}" ]; then
+        "${PYTHON}" -u "${SCRIPT_DIR}/fast_hf_download.py" \
+            --url "${url}" --fallback_url "${fallback}" --out "${out_file}" --workers "${WORKERS}" --chunk_mb 16
+    else
+        "${PYTHON}" -u "${SCRIPT_DIR}/fast_hf_download.py" \
+            --url "${url}" --out "${out_file}" --workers "${WORKERS}" --chunk_mb 16
     fi
-
-    echo "[DL] Fetching ${url} -> ${archive}"
-    wget -c --tries=15 --timeout=30 --read-timeout=60 --progress=dot:giga -O "${archive}" "${url}"
-
-    echo "[EXTRACT] Extracting ${archive} -> ${dest_dir}"
-    tar ${tar_flags} "${archive}" -C "${dest_dir}"
-    touch "${marker}"
-
-    echo "[CLEAN] Removing archive ${archive} to conserve /mnt/sda1 disk space"
-    rm -f "${archive}"
 }
 
-echo "============================================================"
-echo "1/2: Virtual KITTI 2.0.3 (~15.7 GB -> ~12,756 stereo pairs)"
-echo "============================================================"
-dl_and_extract \
-    "https://download.europe.naverlabs.com/virtual_kitti_2.0.3/vkitti_2.0.3_textgt.tar.gz" \
-    "${VKITTI_DIR}/vkitti_2.0.3_textgt.tar.gz" \
-    "${VKITTI_DIR}" \
-    "${VKITTI_DIR}/.done_textgt" \
-    "-xzf"
+echo "======================================================================"
+echo "1/3: Virtual KITTI 2.0.3 via hf-mirror.com (${WORKERS} threads, ~14.6 GB)"
+echo "======================================================================"
+if [ ! -f "${VKITTI_DIR}/.done_textgt" ]; then
+    fast_dl \
+        "https://hf-mirror.com/datasets/kronecker0122/vkitti2/resolve/main/vkitti_2.0.3_textgt.tar.gz" \
+        "${VKITTI_DIR}/vkitti_2.0.3_textgt.tar.gz" \
+        "https://download.europe.naverlabs.com/virtual_kitti_2.0.3/vkitti_2.0.3_textgt.tar.gz"
+    tar -xzf "${VKITTI_DIR}/vkitti_2.0.3_textgt.tar.gz" -C "${VKITTI_DIR}"
+    touch "${VKITTI_DIR}/.done_textgt"
+    rm -f "${VKITTI_DIR}/vkitti_2.0.3_textgt.tar.gz"
+fi
 
-dl_and_extract \
-    "https://download.europe.naverlabs.com/virtual_kitti_2.0.3/vkitti_2.0.3_rgb.tar" \
-    "${VKITTI_DIR}/vkitti_2.0.3_rgb.tar" \
-    "${VKITTI_DIR}" \
-    "${VKITTI_DIR}/.done_rgb" \
-    "-xf"
+if [ ! -f "${VKITTI_DIR}/.done_rgb" ]; then
+    fast_dl \
+        "https://hf-mirror.com/datasets/kronecker0122/vkitti2/resolve/main/vkitti_2.0.3_rgb.tar" \
+        "${VKITTI_DIR}/vkitti_2.0.3_rgb.tar" \
+        "https://download.europe.naverlabs.com/virtual_kitti_2.0.3/vkitti_2.0.3_rgb.tar"
+    echo "[EXTRACT] Extracting vkitti_2.0.3_rgb.tar ..."
+    tar -xf "${VKITTI_DIR}/vkitti_2.0.3_rgb.tar" -C "${VKITTI_DIR}"
+    touch "${VKITTI_DIR}/.done_rgb"
+    rm -f "${VKITTI_DIR}/vkitti_2.0.3_rgb.tar"
+fi
 
-dl_and_extract \
-    "https://download.europe.naverlabs.com/virtual_kitti_2.0.3/vkitti_2.0.3_depth.tar" \
-    "${VKITTI_DIR}/vkitti_2.0.3_depth.tar" \
-    "${VKITTI_DIR}" \
-    "${VKITTI_DIR}/.done_depth" \
-    "-xf"
+if [ ! -f "${VKITTI_DIR}/.done_depth" ]; then
+    fast_dl \
+        "https://hf-mirror.com/datasets/kronecker0122/vkitti2/resolve/main/vkitti_2.0.3_depth.tar" \
+        "${VKITTI_DIR}/vkitti_2.0.3_depth.tar" \
+        "https://download.europe.naverlabs.com/virtual_kitti_2.0.3/vkitti_2.0.3_depth.tar"
+    echo "[EXTRACT] Extracting vkitti_2.0.3_depth.tar ..."
+    tar -xf "${VKITTI_DIR}/vkitti_2.0.3_depth.tar" -C "${VKITTI_DIR}"
+    touch "${VKITTI_DIR}/.done_depth"
+    rm -f "${VKITTI_DIR}/vkitti_2.0.3_depth.tar"
+fi
 
-echo "============================================================"
-echo "2/2: SceneFlow Driving + Monkaa (~21,000+ stereo pairs)"
-echo "============================================================"
-dl_and_extract \
-    "https://lmb.informatik.uni-freiburg.de/data/SceneFlowDatasets_CVPR16/Release_april16/data/Driving/raw_data/driving__frames_cleanpass.tar" \
-    "${SF_DIR}/driving__frames_cleanpass.tar" \
-    "${SF_DIR}/driving" \
-    "${SF_DIR}/driving/.done_rgb" \
-    "-xf"
+echo "======================================================================"
+echo "2/3: SceneFlow Driving via hf-mirror.com (${WORKERS} threads, ~23.1 GB)"
+echo "======================================================================"
+if [ ! -f "${SF_DIR}/.done_driving" ]; then
+    for part in Driving_part_aa Driving_part_ab Driving_part_ac; do
+        fast_dl \
+            "https://hf-mirror.com/datasets/aeolusguan/SceneFlow/resolve/main/Driving/${part}" \
+            "${SF_DIR}/${part}"
+    done
+    echo "[EXTRACT] Streaming tar extraction of Driving_part_* ..."
+    cat "${SF_DIR}"/Driving_part_* | tar -xf - -C "${SF_DIR}"
+    test -d "${SF_DIR}/Driving/frames_cleanpass"
+    touch "${SF_DIR}/.done_driving"
+    rm -f "${SF_DIR}"/Driving_part_*
+fi
 
-dl_and_extract \
-    "https://lmb.informatik.uni-freiburg.de/data/SceneFlowDatasets_CVPR16/Release_april16/data/Driving/derived_data/driving__disparity.tar.bz2" \
-    "${SF_DIR}/driving__disparity.tar.bz2" \
-    "${SF_DIR}/driving" \
-    "${SF_DIR}/driving/.done_disp" \
-    "-xjf"
+echo "======================================================================"
+echo "3/3: SceneFlow Monkaa via hf-mirror.com (${WORKERS} threads, ~50.0 GB)"
+echo "======================================================================"
+if [ ! -f "${SF_DIR}/.done_monkaa" ]; then
+    for part in Monkaa_part_aa Monkaa_part_ab Monkaa_part_ac Monkaa_part_ad Monkaa_part_ae; do
+        fast_dl \
+            "https://hf-mirror.com/datasets/aeolusguan/SceneFlow/resolve/main/Monkaa/${part}" \
+            "${SF_DIR}/${part}"
+    done
+    echo "[EXTRACT] Streaming tar extraction of Monkaa_part_* ..."
+    cat "${SF_DIR}"/Monkaa_part_* | tar -xf - -C "${SF_DIR}"
+    test -d "${SF_DIR}/Monkaa/frames_cleanpass"
+    touch "${SF_DIR}/.done_monkaa"
+    rm -f "${SF_DIR}"/Monkaa_part_*
+fi
 
-dl_and_extract \
-    "https://lmb.informatik.uni-freiburg.de/data/SceneFlowDatasets_CVPR16/Release_april16/data/Monkaa/raw_data/monkaa__frames_cleanpass.tar" \
-    "${SF_DIR}/monkaa__frames_cleanpass.tar" \
-    "${SF_DIR}/monkaa" \
-    "${SF_DIR}/monkaa/.done_rgb" \
-    "-xf"
-
-dl_and_extract \
-    "https://lmb.informatik.uni-freiburg.de/data/SceneFlowDatasets_CVPR16/Release_april16/data/Monkaa/derived_data/monkaa__disparity.tar.bz2" \
-    "${SF_DIR}/monkaa__disparity.tar.bz2" \
-    "${SF_DIR}/monkaa" \
-    "${SF_DIR}/monkaa/.done_disp" \
-    "-xjf"
-
-echo "============================================================"
-echo "[ALL DATASETS READY] Disk usage under ${DATA_ROOT}:"
+echo "======================================================================"
+echo "[ALL HF-MIRROR DATASETS READY] Disk usage under ${DATA_ROOT}:"
 du -sh "${VKITTI_DIR}" "${SF_DIR}"
 df -h /mnt/sda1
-echo "============================================================"
+echo "======================================================================"
