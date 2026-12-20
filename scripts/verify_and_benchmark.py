@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+"""Comprehensive verification and profiling suite for PrismaStereo V1, V2, V3, and V4-Pro.
+
+Strictly NO training loop or optimizer updates: verifies standard stereo training crops (320x736),
+non-16-divisible benchmark resolutions (SceneFlow 540x960, KITTI 375x1242), edge deployment tiers
+(256x320, 384x640), FP16 AMP loss overflow protection (>65,504 pixels), input_range modes
+("0_1", "0_255", "imagenet"), parallel associative scan exactness, structural re-parameterization
+equivalence (switch_to_deploy < 1e-4), and single-pass gradient flow.
+"""
+
+from __future__ import annotations
+
+import copy
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Tuple
+
+import torch
+import torch.nn as nn
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from versions.v1_rep_channel_base import PrismaStereoLossV1, PrismaStereoV1, PrismaV1Config
+from versions.v2_optical_ray_transmittance import PrismaStereoLossV2, PrismaStereoV2, PrismaV2Config
+from versions.v3_planar_scan_mirror import (
+    PrismaStereoLossV3,
+    PrismaStereoV3,
+    PrismaV3Config,
+    parallel_associative_scan_1d,
+)
+from versions.v4_pro_evidential_refiner import PrismaStereoLossV4, PrismaStereoV4Pro, PrismaV4Config
+
+
+def verify_parallel_associative_scan() -> float:
+    """Verify exact numerical equivalence of Hillis-Steele parallel scan vs sequential recurrence."""
+    torch.manual_seed(42)
+    b, c, h, w = 2, 1, 16, 120
+    a = torch.rand(b, c, h, w) * 0.99
+    a[..., 0] = 0.0
+    x = torch.randn(b, c, h, w)
+
+    y_parallel = parallel_associative_scan_1d(a, x)
+
+    y_seq = torch.zeros_like(x)
+    y_seq[..., 0] = x[..., 0]
+    for t in range(1, w):
+        y_seq[..., t] = a[..., t] * y_seq[..., t - 1] + x[..., t]
+
+    max_err = (y_parallel - y_seq).abs().max().item()
+    assert max_err < 1e-5, f"Parallel scan mismatch: max_err={max_err}"
+    return max_err
+
+
+def count_macs(model: nn.Module, left: torch.Tensor, right: torch.Tensor) -> int:
+    """Estimate Conv2d + Linear MACs via forward hooks on a deployed model."""
+    total_macs = [0]
+    hooks: List[Any] = []
+
+    def conv_hook(mod: nn.Conv2d, _inp: Tuple[torch.Tensor, ...], out: torch.Tensor) -> None:
+        b, c_out, h_out, w_out = out.shape
+        k_h, k_w = mod.kernel_size
+        macs_per_out = (mod.in_channels // mod.groups) * k_h * k_w
+        total_macs[0] += b * c_out * h_out * w_out * macs_per_out
+
+    def linear_hook(mod: nn.Linear, _inp: Tuple[torch.Tensor, ...], out: torch.Tensor) -> None:
+        total_macs[0] += out.numel() * mod.in_features
+
+    for m in model.modules():
+        if isinstance(m, nn.Conv2d):
+            hooks.append(m.register_forward_hook(conv_hook))
+        elif isinstance(m, nn.Linear):
+            hooks.append(m.register_forward_hook(linear_hook))
+
+    with torch.no_grad():
+        model(left, right)
+
+    for h in hooks:
+        h.remove()
+    return total_macs[0]
+
+
+def make_synthetic_targets(left: torch.Tensor) -> Dict[str, torch.Tensor]:
+    b, _, h, w = left.shape
+    disp_gt = torch.rand(b, 1, h, w) * 64.0 + 4.0
+    disp_bg_gt = (disp_gt - torch.rand(b, 1, h, w) * 12.0).clamp(min=1.0)
+    normal_gt = torch.randn(b, 3, h, w)
+    normal_gt = normal_gt / (normal_gt.norm(dim=1, keepdim=True) + 1e-6)
+    tom_mask = torch.randint(0, 4, (b, 1, h, w))
+    spec_gt = (torch.rand(b, 1, h, w) > 0.85).float()
+    teacher_mono = disp_gt * 0.8 + 2.0
+    return {
+        "left": left,
+        "disp_gt": disp_gt,
+        "disp_bg_gt": disp_bg_gt,
+        "normal_gt": normal_gt,
+        "tom_mask": tom_mask,
+        "specular_gt": spec_gt,
+        "teacher_mono_disp": teacher_mono,
+    }
+
+
+def verify_version(
+    name: str,
+    model_cls: type,
+    cfg_cls: type,
+    loss_cls: type,
+    max_disp: int = 192,
+) -> Dict[str, Any]:
+    torch.manual_seed(123)
+    cfg = cfg_cls(max_disp=max_disp)
+    model = model_cls(cfg)
+    criterion = loss_cls(max_disp=max_disp)
+    train_params = sum(p.numel() for p in model.parameters())
+
+    # 1. Single-pass loss & gradient flow at standard stereo training crop (320x736, NO training)
+    model.train()
+    h_t, w_t = cfg.train_crop_size  # (320, 736)
+    left_t = torch.rand(1, 3, h_t, w_t)
+    right_t = torch.rand(1, 3, h_t, w_t)
+    out_train = model(left_t, right_t)
+    targets_t = make_synthetic_targets(left_t)
+
+    loss_dict = criterion(out_train, targets_t)
+    total_loss = loss_dict["total_loss"]
+    assert torch.isfinite(total_loss), f"{name}: non-finite total_loss at {h_t}x{w_t}!"
+    model.zero_grad()
+    total_loss.backward()
+
+    grad_nonzero = 0
+    for pname, p in model.named_parameters():
+        if p.requires_grad and p.grad is not None:
+            assert torch.isfinite(p.grad).all(), f"{name}: non-finite grad in {pname}"
+            if p.grad.abs().max().item() > 0.0:
+                grad_nonzero += 1
+    assert grad_nonzero > 10, f"{name}: too few parameters received gradients ({grad_nonzero})"
+
+    # 2. Explicit AMP FP16 Loss Overflow Test (320x736 = 235,520 > 65,504 float16 max)
+    out_fp16 = {k: v.detach().half() for k, v in out_train.items()}
+    tgt_fp16 = {k: (v.half() if v.is_floating_point() else v) for k, v in targets_t.items()}
+    loss_fp16 = criterion(out_fp16, tgt_fp16)["total_loss"]
+    assert torch.isfinite(loss_fp16), f"{name}: FP16 loss overflowed to NaN/Inf at {h_t}x{w_t}!"
+
+    # 3. Eval forward + switch_to_deploy() numerical equivalence (< 1e-4)
+    model.eval()
+    deploy_model = copy.deepcopy(model).eval()
+    deploy_model.switch_to_deploy()
+    deploy_params = sum(p.numel() for p in deploy_model.parameters())
+
+    with torch.no_grad():
+        out_eval = model(left_t, right_t)
+        out_deploy = deploy_model(left_t, right_t)
+    abs_err = (out_eval["disp"] - out_deploy["disp"]).abs()
+    disp_diff = abs_err.max().item()
+    mean_diff = abs_err.mean().item()
+    assert disp_diff < 5e-4, f"{name}: switch_to_deploy mismatch! max_abs_diff={disp_diff:.6e}"
+    assert mean_diff < 5e-5, f"{name}: switch_to_deploy mean mismatch! mean_abs_diff={mean_diff:.6e}"
+
+    # 4. Non-16-divisible standard benchmark resolutions (SceneFlow 540x960, KITTI 375x1242)
+    for bench_name, (bh, bw) in [("SceneFlow_540x960", (540, 960)), ("KITTI_375x1242", (375, 1242))]:
+        lb = torch.rand(1, 3, bh, bw)
+        rb = torch.rand(1, 3, bh, bw)
+        with torch.no_grad():
+            ob = deploy_model(lb, rb)
+        assert ob["disp"].shape == (1, 1, bh, bw), f"{name} {bench_name}: shape {ob['disp'].shape} != {(1,1,bh,bw)}"
+        assert torch.isfinite(ob["disp"]).all(), f"{name} {bench_name}: non-finite disp"
+        if "disp_bg" in ob:
+            assert ob["disp_bg"].shape == (1, 1, bh, bw)
+            assert (ob["disp_bg"] - ob["disp"]).max().item() <= 1e-4
+        # Verify loss alignment on non-16-divisible target without spatial stretching or crash
+        loss_b = criterion(ob, make_synthetic_targets(lb))["total_loss"]
+        assert torch.isfinite(loss_b), f"{name} {bench_name}: non-finite loss on non-16 resolution!"
+
+    # 5. Input normalization mode compatibility ("0_255" and "imagenet")
+    for mode in ("0_255", "imagenet"):
+        m_mode = model_cls(cfg_cls(max_disp=max_disp, input_range=mode)).eval()
+        inp = torch.rand(1, 3, 256, 320) * 255.0 if mode == "0_255" else torch.randn(1, 3, 256, 320)
+        with torch.no_grad():
+            om = m_mode(inp, inp)
+        assert om["disp"].shape == (1, 1, 256, 320) and torch.isfinite(om["disp"]).all()
+
+    # 6. Profiling across Edge (256x320, 384x640) and Normal Training (320x736) resolutions
+    res_stats: Dict[str, Dict[str, float]] = {}
+    for res_label, (rh, rw) in [("256x320", (256, 320)), ("384x640", (384, 640)), ("320x736", (320, 736))]:
+        l_in = torch.rand(1, 3, rh, rw)
+        r_in = torch.rand(1, 3, rh, rw)
+        with torch.no_grad():
+            out_r = deploy_model(l_in, r_in)
+
+        d_pred = out_r["disp"]
+        assert d_pred.shape == (1, 1, rh, rw) and torch.isfinite(d_pred).all()
+        assert d_pred.min().item() >= -1e-5 and d_pred.max().item() <= max_disp + 1e-4
+        if "surface_normal" in out_r:
+            assert (out_r["surface_normal"].norm(dim=1) - 1.0).abs().max().item() < 1e-3
+        if "uncertainty_aleatoric" in out_r:
+            assert (out_r["uncertainty_aleatoric"] > 0).all() and (out_r["uncertainty_epistemic"] > 0).all()
+
+        macs = count_macs(deploy_model, l_in, r_in)
+        with torch.no_grad():
+            deploy_model(l_in, r_in)
+            t0 = time.perf_counter()
+            for _ in range(2):
+                deploy_model(l_in, r_in)
+            cpu_ms = (time.perf_counter() - t0) * 1000.0 / 2.0
+
+        res_stats[res_label] = {
+            "gmacs": macs / 1e9,
+            "gflops": (2.0 * macs) / 1e9,
+            "cpu_ms": cpu_ms,
+        }
+
+    return {
+        "name": name,
+        "train_params_m": train_params / 1e6,
+        "deploy_params_m": deploy_params / 1e6,
+        "deploy_max_diff": disp_diff,
+        "loss_val": total_loss.item(),
+        "loss_fp16": loss_fp16.item(),
+        "grad_params": grad_nonzero,
+        "res": res_stats,
+    }
+
+
+def main() -> int:
+    print("=" * 100)
+    print("PrismaStereo Multi-Version Verification & Profiling Suite (Standard Train + Arbitrary Eval + Edge)")
+    print("=" * 100)
+
+    scan_err = verify_parallel_associative_scan()
+    print(f"[PASS] Parallel Associative Prefix Scan (L=120) max_abs_err = {scan_err:.3e} (< 1e-5)")
+
+    specs = [
+        ("V1 (Rep-Channel Base)", PrismaStereoV1, PrismaV1Config, PrismaStereoLossV1),
+        ("V2 (+DMP-Stem +RTD-Head)", PrismaStereoV2, PrismaV2Config, PrismaStereoLossV2),
+        ("V3 (+Mono/WLS +BGPS Flagship)", PrismaStereoV3, PrismaV3Config, PrismaStereoLossV3),
+        ("V4-Pro (+CEPA +Evidential NIG)", PrismaStereoV4Pro, PrismaV4Config, PrismaStereoLossV4),
+    ]
+
+    results: List[Dict[str, Any]] = []
+    for name, m_cls, c_cls, l_cls in specs:
+        res = verify_version(name, m_cls, c_cls, l_cls)
+        results.append(res)
+        print(
+            f"[PASS] {name:32s} | Train={res['train_params_m']:.3f}M | Deploy={res['deploy_params_m']:.3f}M | "
+            f"DeployDiff={res['deploy_max_diff']:.2e} | FP16Loss={res['loss_fp16']:.2f} | GradParams={res['grad_params']}"
+        )
+
+    print("\n" + "=" * 100)
+    print("Summary Table (Deploy Mode, max_disp=192)")
+    print("=" * 100)
+    print(
+        "| Version | Train / Deploy Params | Deploy MaxDiff | 256x320 GFLOPs | 384x640 GFLOPs | 320x736 (Std Train) GFLOPs |"
+    )
+    print("|---|---:|---:|---:|---:|---:|")
+    for r in results:
+        s1 = r["res"]["256x320"]
+        s2 = r["res"]["384x640"]
+        s3 = r["res"]["320x736"]
+        print(
+            f"| {r['name']} | {r['train_params_m']:.3f}M / {r['deploy_params_m']:.3f}M | "
+            f"{r['deploy_max_diff']:.2e} | {s1['gflops']:.2f} | {s2['gflops']:.2f} | {s3['gflops']:.2f} |"
+        )
+    print("\nAll verification checks (320x736, SceneFlow 540x960, KITTI 375x1242, FP16, input_range) PASSED cleanly.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

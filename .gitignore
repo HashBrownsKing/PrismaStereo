@@ -1,0 +1,33 @@
+# Third-party arXiv PDFs (reproducible via literature/download_papers.py)
+literature/papers/*.pdf
+literature/papers/*.tmp
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Training outputs, checkpoints, logs, datasets
+checkpoints/
+logs/
+runs/
+datasets/
+.cache/
+*.pth
+*.pt
+*.ckpt
+*.onnx
+*.hbm
+*.tar
+*.tar.gz
+*.tar.bz2
+*.zip
+*.npz
+*.npy
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
