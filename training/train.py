@@ -191,6 +191,7 @@ def run_stage(
     best_score_ref: List[float],
     max_steps_override: Optional[int] = None,
 ) -> None:
+    save_dir.mkdir(parents=True, exist_ok=True)
     print(
         f"\n{'=' * 90}\n"
         f"[Stage {stage_idx}] Samples={len(train_dataset)} | Epochs={epochs} | "

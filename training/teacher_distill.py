@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 import sys
 from pathlib import Path
 from typing import Optional
@@ -39,6 +40,18 @@ class PrivilegedMonoTeacher(nn.Module):
 
         if str(fs_dir) not in sys.path:
             sys.path.insert(0, str(fs_dir))
+
+        # Patch Python 3.10+ union type annotations inside writable local dinov2 cache for Python 3.9
+        if sys.version_info < (3, 10) and (dino_dir / "dinov2").exists():
+            for py_file in (dino_dir / "dinov2").rglob("*.py"):
+                try:
+                    if not os.access(py_file, os.W_OK):
+                        continue
+                    txt = py_file.read_text(encoding="utf-8")
+                    if " | " in txt and "from __future__ import annotations" not in txt:
+                        py_file.write_text("from __future__ import annotations\n" + txt, encoding="utf-8")
+                except Exception:
+                    pass
 
         # Patch torch.hub.load temporarily to force offline local DINOv2 loading
         orig_hub_load = torch.hub.load
