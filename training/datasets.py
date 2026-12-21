@@ -294,32 +294,35 @@ class SceneFlowDataset(Dataset):
         sub_roots = [root] + [p for p in sorted(root.iterdir()) if p.is_dir()]
         seen_left = set()
         for sub_root in sub_roots:
-            rgb_root = sub_root / "frames_cleanpass"
             disp_root = sub_root / "disparity"
-            if not (rgb_root.exists() and disp_root.exists()):
+            if not disp_root.exists():
                 continue
-            for dirpath, _dirnames, filenames in os.walk(rgb_root):
-                dp = Path(dirpath)
-                if dp.name.lower() != "left":
+            for pass_name in ("frames_finalpass", "frames_cleanpass"):
+                rgb_root = sub_root / pass_name
+                if not rgb_root.exists():
                     continue
-                right_dir = dp.parent / ("right" if dp.name == "left" else "Right")
-                if not right_dir.exists():
-                    continue
-                rel = dp.relative_to(rgb_root)
-                disp_dir = disp_root / rel
-                if not disp_dir.exists():
-                    continue
-                for fname in sorted(filenames):
-                    if not fname.lower().endswith((".png", ".webp", ".jpg")):
+                for dirpath, _dirnames, filenames in os.walk(rgb_root):
+                    dp = Path(dirpath)
+                    if dp.name.lower() != "left":
                         continue
-                    l_p = dp / fname
-                    if l_p in seen_left:
+                    right_dir = dp.parent / ("right" if dp.name == "left" else "Right")
+                    if not right_dir.exists():
                         continue
-                    r_p = right_dir / fname
-                    d_p = disp_dir / (Path(fname).stem + ".pfm")
-                    if r_p.exists() and d_p.exists():
-                        seen_left.add(l_p)
-                        self.samples.append((l_p, r_p, d_p))
+                    rel = dp.relative_to(rgb_root)
+                    disp_dir = disp_root / rel
+                    if not disp_dir.exists():
+                        continue
+                    for fname in sorted(filenames):
+                        if not fname.lower().endswith((".png", ".webp", ".jpg")):
+                            continue
+                        l_p = dp / fname
+                        if l_p in seen_left:
+                            continue
+                        r_p = right_dir / fname
+                        d_p = disp_dir / (Path(fname).stem + ".pfm")
+                        if r_p.exists() and d_p.exists():
+                            seen_left.add(l_p)
+                            self.samples.append((l_p, r_p, d_p))
 
     def __len__(self) -> int:
         return len(self.samples)

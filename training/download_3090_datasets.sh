@@ -72,8 +72,11 @@ if [ ! -f "${SF_DIR}/.done_driving" ]; then
             "${SF_DIR}/${part}"
     done
     echo "[EXTRACT] Streaming tar extraction of Driving_part_* ..."
-    cat "${SF_DIR}"/Driving_part_* | tar -xf - -C "${SF_DIR}"
-    test -d "${SF_DIR}/Driving/frames_cleanpass"
+    (set +o pipefail; cat "${SF_DIR}"/Driving_part_* | tar -xf - -C "${SF_DIR}")
+    if [ ! -d "${SF_DIR}/Driving/frames_finalpass" ] && [ ! -d "${SF_DIR}/Driving/frames_cleanpass" ]; then
+        echo "[ERROR] Driving RGB directory missing after extraction!" >&2
+        exit 1
+    fi
     touch "${SF_DIR}/.done_driving"
     rm -f "${SF_DIR}"/Driving_part_*
 fi
@@ -88,8 +91,11 @@ if [ ! -f "${SF_DIR}/.done_monkaa" ]; then
             "${SF_DIR}/${part}"
     done
     echo "[EXTRACT] Streaming tar extraction of Monkaa_part_* ..."
-    cat "${SF_DIR}"/Monkaa_part_* | tar -xf - -C "${SF_DIR}"
-    test -d "${SF_DIR}/Monkaa/frames_cleanpass"
+    (set +o pipefail; cat "${SF_DIR}"/Monkaa_part_* | tar -xf - -C "${SF_DIR}")
+    if [ ! -d "${SF_DIR}/Monkaa/frames_finalpass" ] && [ ! -d "${SF_DIR}/Monkaa/frames_cleanpass" ]; then
+        echo "[ERROR] Monkaa RGB directory missing after extraction!" >&2
+        exit 1
+    fi
     touch "${SF_DIR}/.done_monkaa"
     rm -f "${SF_DIR}"/Monkaa_part_*
 fi
