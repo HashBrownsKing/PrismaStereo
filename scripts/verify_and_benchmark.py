@@ -25,6 +25,7 @@ if str(ROOT) not in sys.path:
 
 from versions.v1_rep_channel_base import PrismaStereoLossV1, PrismaStereoV1, PrismaV1Config
 from versions.v2_optical_ray_transmittance import PrismaStereoLossV2, PrismaStereoV2, PrismaV2Config
+from versions.v3_1_sota_planar_gru import PrismaStereoLossV31, PrismaStereoV31, PrismaV31Config
 from versions.v3_planar_scan_mirror import (
     PrismaStereoLossV3,
     PrismaStereoV3,
@@ -91,6 +92,7 @@ def make_synthetic_targets(left: torch.Tensor) -> Dict[str, torch.Tensor]:
     tom_mask = torch.randint(0, 4, (b, 1, h, w))
     spec_gt = (torch.rand(b, 1, h, w) > 0.85).float()
     teacher_mono = disp_gt * 0.8 + 2.0
+    fs_teacher = (disp_gt + torch.randn_like(disp_gt) * 0.5).clamp(min=1.0, max=190.0)
     return {
         "left": left,
         "disp_gt": disp_gt,
@@ -99,6 +101,7 @@ def make_synthetic_targets(left: torch.Tensor) -> Dict[str, torch.Tensor]:
         "tom_mask": tom_mask,
         "specular_gt": spec_gt,
         "teacher_mono_disp": teacher_mono,
+        "fs_teacher_disp": fs_teacher,
     }
 
 
@@ -235,6 +238,7 @@ def main() -> int:
         ("V1 (Rep-Channel Base)", PrismaStereoV1, PrismaV1Config, PrismaStereoLossV1),
         ("V2 (+DMP-Stem +RTD-Head)", PrismaStereoV2, PrismaV2Config, PrismaStereoLossV2),
         ("V3 (+Mono/WLS +BGPS Flagship)", PrismaStereoV3, PrismaV3Config, PrismaStereoLossV3),
+        ("V3.1 (+4Scale/CEPA/BGPSv2/MP-GRU)", PrismaStereoV31, PrismaV31Config, PrismaStereoLossV31),
         ("V4-Pro (+CEPA +Evidential NIG)", PrismaStereoV4Pro, PrismaV4Config, PrismaStereoLossV4),
     ]
 

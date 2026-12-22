@@ -27,6 +27,17 @@ BOOSTER_VAL_SCENES = {
 }
 
 
+def get_booster_fs_cache_relpath(scene: str, left_path: Path) -> Path:
+    """Deterministic cache relative path for Booster train pairs."""
+    return Path("booster") / f"{scene}__{left_path.stem}.npy"
+
+
+def get_public_fs_cache_relpath(subset: str, left_rel: str) -> Path:
+    """Deterministic cache relative path for PublicLite train pairs."""
+    slug = str(Path(left_rel).with_suffix("")).replace("\\", "__").replace("/", "__")
+    return Path("public") / f"{subset}__{slug}.npy"
+
+
 def prepare_booster_cache(
     booster_balanced_dir: str | Path,
     cache_dir: str | Path,
@@ -100,7 +111,7 @@ def prepare_booster_cache(
 
 
 class BoosterCachedDataset(Dataset):
-    """Booster Quarter-res dataset with dense GT disparity and pixel-wise ToM material masks."""
+    """Booster Quarter-res dataset with dense GT disparity, ToM material masks, and optional FS teacher cache."""
 
     def __init__(
         self,
@@ -108,10 +119,12 @@ class BoosterCachedDataset(Dataset):
         split: str = "train",
         augmentor: Optional[Callable] = None,
         repeat: int = 1,
+        fs_cache_dir: Optional[str | Path] = None,
     ) -> None:
         self.cache_dir = Path(cache_dir)
         self.split = split
         self.augmentor = augmentor
+        self.fs_cache_root = Path(fs_cache_dir) if (fs_cache_dir and split == "train") else None
         self.samples: List[Dict[str, Any]] = []
 
         for scene_dir in sorted(self.cache_dir.iterdir()):
@@ -129,6 +142,11 @@ class BoosterCachedDataset(Dataset):
             for left_p in sorted(cam0_dir.glob("*.png")):
                 right_p = cam2_dir / left_p.name
                 if right_p.exists():
+                    fs_p = (
+                        self.fs_cache_root / get_booster_fs_cache_relpath(scene_dir.name, left_p)
+                        if self.fs_cache_root is not None
+                        else None
+                    )
                     self.samples.append(
                         {
                             "scene": scene_dir.name,
@@ -136,6 +154,7 @@ class BoosterCachedDataset(Dataset):
                             "right": right_p,
                             "disp": disp_p,
                             "mask": mask_p if mask_p.exists() else None,
+                            "fs_disp": fs_p,
                         }
                     )
 
@@ -157,8 +176,12 @@ class BoosterCachedDataset(Dataset):
         else:
             tom_mask = np.zeros(disp.shape, dtype=np.int64)
 
+        fs_disp = None
+        if s["fs_disp"] is not None and s["fs_disp"].exists():
+            fs_disp = np.load(s["fs_disp"]).astype(np.float32)
+
         if self.augmentor is not None:
-            return self.augmentor(left_u8, right_u8, disp, tom_mask)
+            return self.augmentor(left_u8, right_u8, disp, tom_mask, fs_teacher_disp=fs_disp)
 
         return {
             "left": torch.from_numpy((left_u8.astype(np.float32) / 255.0).transpose(2, 0, 1).copy()),
@@ -178,8 +201,10 @@ class PublicLiteDataset(Dataset):
         split: str = "train",
         augmentor: Optional[Callable] = None,
         repeat: int = 1,
+        fs_cache_dir: Optional[str | Path] = None,
     ) -> None:
         self.augmentor = augmentor
+        self.fs_cache_root = Path(fs_cache_dir) if (fs_cache_dir and split == "train") else None
         with open(index_json, "r", encoding="utf-8") as f:
             meta = json.load(f)
         root = Path(meta["data_root"])
@@ -198,13 +223,20 @@ class PublicLiteDataset(Dataset):
                 disp_rel = e.get("gt_disp_occ") or e["gt_disp"]
                 disp_p = root / disp_rel
                 if left_p.exists() and right_p.exists() and disp_p.exists():
+                    fs_p = (
+                        self.fs_cache_root / get_public_fs_cache_relpath(name, e["left"])
+                        if self.fs_cache_root is not None
+                        else None
+                    )
                     self.samples.append(
                         {
                             "subset": name,
+                            "left_rel": e["left"],
                             "left": left_p,
                             "right": right_p,
                             "disp": disp_p,
                             "is_pfm": str(disp_p).lower().endswith(".pfm"),
+                            "fs_disp": fs_p,
                         }
                     )
 
@@ -220,8 +252,12 @@ class PublicLiteDataset(Dataset):
         right_u8 = read_rgb_uint8(s["right"])
         disp = read_pfm(s["disp"]) if s["is_pfm"] else read_kitti_disp(s["disp"])
 
+        fs_disp = None
+        if s["fs_disp"] is not None and s["fs_disp"].exists():
+            fs_disp = np.load(s["fs_disp"]).astype(np.float32)
+
         if self.augmentor is not None:
-            return self.augmentor(left_u8, right_u8, disp, None)
+            return self.augmentor(left_u8, right_u8, disp, None, fs_teacher_disp=fs_disp)
 
         return {
             "left": torch.from_numpy((left_u8.astype(np.float32) / 255.0).transpose(2, 0, 1).copy()),
