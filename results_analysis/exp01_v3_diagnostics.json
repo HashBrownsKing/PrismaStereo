@@ -1,0 +1,199 @@
+{
+  "experiment_id": "Exp-01",
+  "model": "PrismaStereo-V3",
+  "version_dir": "versions/v3_planar_scan_mirror",
+  "completed_at": "2026-12-22T05:51:20+08:00",
+  "git_commit_trained": "9cced82",
+  "hardware": "RTX 3090 (GPU 0, torch 2.8.0+cu128, BF16 AMP)",
+  "checkpoints": {
+    "best_tom": {
+      "remote_path": "/mnt/sda1/liushubin/PrismaStereo/checkpoints/v3/best_tom.pth",
+      "size_mb": 26.0,
+      "stage": 3,
+      "epoch": 12,
+      "composite_score": 4.167,
+      "train_params_m": 2.219
+    },
+    "best_deploy": {
+      "remote_path": "/mnt/sda1/liushubin/PrismaStereo/checkpoints/v3/best_deploy.pth",
+      "size_mb": 8.0,
+      "deploy_params_m": 2.066,
+      "real_booster_val_tf32_max_diff_px": 0.4482269,
+      "ieee_fp32_equivalence_max_diff_px": 0.000137
+    },
+    "latest": {
+      "remote_path": "/mnt/sda1/liushubin/PrismaStereo/checkpoints/v3/latest.pth",
+      "size_mb": 26.0,
+      "stage": 3,
+      "epoch": 30
+    }
+  },
+  "internal_module_progression_booster_val_fp32": {
+    "1_raw_RTD_fg": {
+      "all_epe": 4.146,
+      "tom_epe": 6.900
+    },
+    "2_WLS_mono": {
+      "all_epe": 11.977,
+      "tom_epe": 13.460
+    },
+    "3_BGPS_planar": {
+      "all_epe": 3.787,
+      "tom_epe": 5.999
+    },
+    "4_final_disp": {
+      "all_epe_fp32": 3.616,
+      "tom_epe_fp32": 5.918,
+      "all_epe_bf16": 3.563,
+      "tom_epe_bf16": 5.910
+    }
+  },
+  "tom_detector_stats_booster_val": {
+    "iou_at_0_5_pct": 66.74,
+    "recall_pct": 85.06,
+    "mean_p_tom_on_tom": 0.798,
+    "mean_p_tom_on_lambertian": 0.243
+  },
+  "booster_val_per_material_category": {
+    "Cat_0_Lambertian": {
+      "valid_pixels": 17542707,
+      "pixel_share_pct": 59.94,
+      "epe": 2.077,
+      "bad2_pct": 21.12,
+      "bad3_pct": 14.84
+    },
+    "Cat_1_Specular_Reflective": {
+      "valid_pixels": 5663719,
+      "pixel_share_pct": 19.35,
+      "epe": 2.049,
+      "bad2_pct": 16.61,
+      "bad3_pct": 10.18
+    },
+    "Cat_2_Transparent": {
+      "valid_pixels": 4209838,
+      "pixel_share_pct": 14.38,
+      "epe": 8.505,
+      "bad2_pct": 68.63,
+      "bad3_pct": 56.62
+    },
+    "Cat_3_Mirror_HighlyReflective": {
+      "valid_pixels": 1850085,
+      "pixel_share_pct": 6.32,
+      "epe": 11.879,
+      "bad2_pct": 64.76,
+      "bad3_pct": 53.13
+    }
+  },
+  "booster_val_per_scene_752x1028": {
+    "Vodka": {
+      "all_epe": 0.855,
+      "all_bad3_pct": 3.67,
+      "tom_epe": 0.801,
+      "tom_bad3_pct": 3.00,
+      "tom_ratio_pct": 56.9
+    },
+    "Bottles1": {
+      "all_epe": 1.557,
+      "all_bad3_pct": 11.50,
+      "tom_epe": 1.745,
+      "tom_bad3_pct": 14.00,
+      "tom_ratio_pct": 8.7
+    },
+    "CoffeeMaker": {
+      "all_epe": 1.762,
+      "all_bad3_pct": 12.50,
+      "tom_epe": 2.276,
+      "tom_bad3_pct": 22.08,
+      "tom_ratio_pct": 28.8
+    },
+    "Moka": {
+      "all_epe": 1.723,
+      "all_bad3_pct": 16.13,
+      "tom_epe": 2.306,
+      "tom_bad3_pct": 29.45,
+      "tom_ratio_pct": 10.1
+    },
+    "TV": {
+      "all_epe": 3.544,
+      "all_bad3_pct": 48.45,
+      "tom_epe": 4.038,
+      "tom_bad3_pct": 56.56,
+      "tom_ratio_pct": 83.0
+    },
+    "Fridge": {
+      "all_epe": 5.972,
+      "all_bad3_pct": 27.29,
+      "tom_epe": 6.964,
+      "tom_bad3_pct": 31.77,
+      "tom_ratio_pct": 83.3
+    },
+    "Oven2": {
+      "all_epe": 8.786,
+      "all_bad3_pct": 40.45,
+      "tom_epe": 12.598,
+      "tom_bad3_pct": 49.51,
+      "tom_ratio_pct": 55.9
+    },
+    "Bedroom": {
+      "all_epe": 7.887,
+      "all_bad3_pct": 38.10,
+      "tom_epe": 26.172,
+      "tom_bad3_pct": 76.07,
+      "tom_ratio_pct": 15.2
+    }
+  },
+  "real_world_benchmarks_held_out_val_fp32": {
+    "kitti15": {
+      "pairs": 30,
+      "epe": 0.933,
+      "bad1_pct": 22.95,
+      "bad2_pct": 7.45,
+      "bad3_pct": 4.07,
+      "best_epoch_bf16_epe": 0.912,
+      "best_epoch_bf16_bad3_pct": 3.74
+    },
+    "eth3d": {
+      "pairs": 4,
+      "epe": 0.841,
+      "bad1_pct": 24.15,
+      "bad2_pct": 9.74,
+      "bad3_pct": 5.08
+    },
+    "middlebury_q": {
+      "pairs": 2,
+      "epe": 2.223,
+      "bad1_pct": 35.77,
+      "bad2_pct": 22.27,
+      "bad3_pct": 17.66
+    }
+  },
+  "deploy_speed_rtx3090_pytorch_eager": {
+    "256x320": {
+      "gflops": 7.93,
+      "fp32_ms": 32.44,
+      "fp32_fps": 30.8,
+      "fp16_ms": 34.82,
+      "fp16_fps": 28.7
+    },
+    "384x640": {
+      "gflops": 23.78,
+      "fp32_ms": 31.88,
+      "fp32_fps": 31.4,
+      "fp16_ms": 36.35,
+      "fp16_fps": 27.5
+    },
+    "320x736": {
+      "gflops": 22.79,
+      "fp32_ms": 32.63,
+      "fp32_fps": 30.6,
+      "fp16_ms": 36.18,
+      "fp16_fps": 27.6
+    },
+    "752x1028": {
+      "fp32_ms": 33.48,
+      "fp32_fps": 29.9,
+      "fp16_ms": 36.77,
+      "fp16_fps": 27.2
+    }
+  }
+}
