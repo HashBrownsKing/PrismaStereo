@@ -2,7 +2,7 @@
 
 **PrismaStereo** 是一套专为**低参数量、端侧实时部署（$\ge 30\text{ FPS}$）**与**非朗伯高难场景（镜面 Mirror、透明 Transparent、强反光 Specular）**设计的深度学习双目深度估计模型族。全系列彻底摒弃端侧瓶颈算子（零 `Conv3d`、零长串行 `ConvGRU`、零 `fft2`、零自定义 CUDA 核），系统引入**光学双色无高光分解、2D 单演局部相位、体渲染 Beer-Lambert 射线累积透射率、中心化闭式 WLS 单双目对齐、四向并行前缀平面扫描（$\lceil\log_2 L\rceil$ 步）与证据 NIG 不确定性建模**。
 
-> **当前阶段状态**：已完成文献调研与归档、架构与训练方法文档设计、五个独立模型版本（`V1 / V2 / V3 / V3.1 / V4-Pro`）实现与本地验证、`Exp-01 (V3)` 70 Epochs 完整三阶段训练与全量 SOTA 同口径实测对标；当前正在 3090 服务器上开展 **`Exp-02 (PrismaStereo-V3.1)`** 普通场景 + 非朗伯双优高精度迭代训练，持续分析台账见 [results_analysis/RESULTS_ANALYSIS.md](file:///d:/StereoMatching/results_analysis/RESULTS_ANALYSIS.md)。
+> **当前阶段状态**：已完成文献调研与归档、架构与训练方法文档设计、五个独立模型版本（`V1 / V2 / V3 / V3.1 / V4-Pro`）实现与本地验证，并已完成 **`Exp-01 (PrismaStereo-V3, 2.07M)`** 与 **`Exp-02 (PrismaStereo-V3.1, 4.52M)`** 完整三阶段训练与全量同口径 SOTA 实测对标——`PrismaStereo-V3.1` 在 `KITTI 2015-Val`（`EPE=0.805, RMSE=2.079`）、`Middlebury-Q`（`RMSE=2.106`）与 `Booster Cat 3` 强镜面（`11.069 / 10.611 px`）均已反超 374.5M 参数量的 `FoundationStereo`，且 `384×640` 静态图达 **`51.9 FPS`**（`256×320` 达 **`84.1 FPS`**）；详见持续分析台账 [results_analysis/RESULTS_ANALYSIS.md](file:///d:/StereoMatching/results_analysis/RESULTS_ANALYSIS.md)。
 
 ---
 
