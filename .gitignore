@@ -8,8 +8,10 @@ __pycache__/
 *$py.class
 .pytest_cache/
 
-# Training outputs, checkpoints, logs, datasets
+# Training outputs, checkpoints, logs, datasets, local demo artifacts
 checkpoints/
+demo_samples/
+demo_outputs/
 logs/
 runs/
 datasets/
