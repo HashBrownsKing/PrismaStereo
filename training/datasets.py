@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
+import zipfile
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -12,7 +14,7 @@ import torch
 from PIL import Image
 from torch.utils.data import Dataset
 
-from .pfm_io import read_kitti_disp, read_pfm, read_rgb_uint8, vkitti2_depth_to_disp
+from .pfm_io import read_kitti_disp, read_pfm, read_pfm_bytes, read_rgb_uint8, vkitti2_depth_to_disp
 
 # Held-out 8 Booster validation scenes (zero scene overlap with the 30 train scenes)
 BOOSTER_VAL_SCENES = {
@@ -387,7 +389,8 @@ def prepare_middlebury14_train_cache(
 ) -> Path:
     """Cache Middlebury-2014 full-res indoor scenes (incl. E/L lighting pairs) at fast training resolution.
 
-    Strictly skips validation scenes (`Teddy`, `Vintage`) so Middlebury-Q-Val remains 100% leak-free.
+    Reads cleanly from readable `*.zip` archives (or readable unzipped scene directories) while strictly
+    excluding validation scenes (`Teddy`, `Vintage`) so Middlebury-Q-Val remains 100% leak-free.
     """
     src_root = Path(mb14_raw_dir)
     dst_root = Path(cache_dir)
@@ -400,55 +403,68 @@ def prepare_middlebury14_train_cache(
 
     cached_scenes: List[str] = []
     cached_pairs = 0
-    for scene_dir in sorted(p for p in src_root.iterdir() if p.is_dir()):
-        base_name = scene_dir.name.replace("-perfect", "").replace("-imperfect", "")
+
+    # Prefer readable *.zip archives (avoids 660 permissions on extracted directories)
+    zip_files = sorted(src_root.glob("*.zip"))
+    for zp in zip_files:
+        scene_name = zp.stem
+        base_name = scene_name.replace("-perfect", "").replace("-imperfect", "")
         if any(f.lower() in base_name.lower() for f in MIDDLEBURY14_VAL_FORBIDDEN):
             continue
-        im0_p = scene_dir / "im0.png"
-        disp_p = scene_dir / "disp0.pfm"
-        if not (im0_p.exists() and disp_p.exists()):
+        if not os.access(zp, os.R_OK):
             continue
+        try:
+            with zipfile.ZipFile(zp, "r") as zf:
+                names = {Path(n).name: n for n in zf.namelist() if not n.endswith("/")}
+                if "im0.png" not in names or "disp0.pfm" not in names:
+                    continue
+                r_names = [n for n in ("im1.png", "im1E.png", "im1L.png") if n in names]
+                if not r_names:
+                    continue
 
-        right_variants = [scene_dir / n for n in ("im1.png", "im1E.png", "im1L.png") if (scene_dir / n).exists()]
-        if not right_variants:
-            continue
+                out_scene = dst_root / scene_name
+                out_scene.mkdir(parents=True, exist_ok=True)
+                raw_disp = read_pfm_bytes(zf.read(names["disp0.pfm"]), name=f"{zp.name}:disp0.pfm")
+                orig_h, orig_w = raw_disp.shape[:2]
+                scale = min(1.0, float(max_width) / float(orig_w))
+                new_w = max(320, int(round(orig_w * scale)))
+                new_h = max(240, int(round(orig_h * scale)))
+                actual_sx = float(new_w) / float(orig_w)
 
-        out_scene = dst_root / scene_dir.name
-        out_scene.mkdir(parents=True, exist_ok=True)
-        raw_disp = read_pfm(disp_p)
-        orig_h, orig_w = raw_disp.shape[:2]
-        scale = min(1.0, float(max_width) / float(orig_w))
-        new_w = max(320, int(round(orig_w * scale)))
-        new_h = max(240, int(round(orig_h * scale)))
-        actual_sx = float(new_w) / float(orig_w)
+                out_disp = out_scene / "disp0.npy"
+                if not out_disp.exists():
+                    disp_r = np.array(
+                        Image.fromarray(raw_disp, mode="F").resize((new_w, new_h), Image.Resampling.NEAREST),
+                        dtype=np.float32,
+                    ) * actual_sx
+                    disp_r[~np.isfinite(disp_r)] = 0.0
+                    disp_r[disp_r < 0.0] = 0.0
+                    np.save(out_disp, disp_r)
 
-        out_disp = out_scene / "disp0.npy"
-        if not out_disp.exists():
-            disp_r = np.array(
-                Image.fromarray(raw_disp, mode="F").resize((new_w, new_h), Image.Resampling.NEAREST),
-                dtype=np.float32,
-            ) * actual_sx
-            disp_r[~np.isfinite(disp_r)] = 0.0
-            disp_r[disp_r < 0.0] = 0.0
-            np.save(out_disp, disp_r)
+                out_im0 = out_scene / "im0.png"
+                if not out_im0.exists():
+                    with Image.open(io.BytesIO(zf.read(names["im0.png"]))) as im:
+                        im.convert("RGB").resize((new_w, new_h), Image.Resampling.BILINEAR).save(out_im0)
 
-        out_im0 = out_scene / "im0.png"
-        if not out_im0.exists():
-            with Image.open(im0_p) as im:
-                im.convert("RGB").resize((new_w, new_h), Image.Resampling.BILINEAR).save(out_im0)
+                for rn in r_names:
+                    out_r = out_scene / rn
+                    if not out_r.exists():
+                        with Image.open(io.BytesIO(zf.read(names[rn]))) as im:
+                            im.convert("RGB").resize((new_w, new_h), Image.Resampling.BILINEAR).save(out_r)
+                    cached_pairs += 1
+                cached_scenes.append(scene_name)
+        except Exception as exc:
+            print(f"[MB14-Cache] Warning: skipping {zp.name} ({exc})", flush=True)
 
-        for r_src in right_variants:
-            out_r = out_scene / r_src.name
-            if not out_r.exists():
-                with Image.open(r_src) as im:
-                    im.convert("RGB").resize((new_w, new_h), Image.Resampling.BILINEAR).save(out_r)
-            cached_pairs += 1
-        cached_scenes.append(scene_dir.name)
-
-    ready_file.write_text(
-        json.dumps({"scenes": cached_scenes, "pairs": cached_pairs, "max_width": max_width}, indent=2),
-        encoding="utf-8",
-    )
+    if cached_pairs > 0:
+        ready_file.write_text(
+            json.dumps({"scenes": cached_scenes, "pairs": cached_pairs, "max_width": max_width}, indent=2),
+            encoding="utf-8",
+        )
+        print(
+            f"[MB14-Cache] Cached {cached_pairs} leak-free indoor pairs across {len(cached_scenes)} scenes at {dst_root}",
+            flush=True,
+        )
     return dst_root
 
 

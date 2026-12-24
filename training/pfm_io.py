@@ -2,36 +2,36 @@
 
 from __future__ import annotations
 
+import io
 import re
 from pathlib import Path
-from typing import Union
+from typing import BinaryIO, Union
 
 import numpy as np
 from PIL import Image
 
 
-def read_pfm(path: Union[str, Path]) -> np.ndarray:
-    """Read a binary PFM disparity file into a float32 (H, W) array."""
-    with open(path, "rb") as f:
-        header = f.readline().decode("ascii").rstrip()
-        if header == "PF":
-            color = True
-        elif header == "Pf":
-            color = False
-        else:
-            raise ValueError(f"Not a valid PFM file: {path} (header={header!r})")
+def read_pfm_stream(f: BinaryIO, name: str = "<stream>") -> np.ndarray:
+    """Read a binary PFM disparity stream into a float32 (H, W) array."""
+    header = f.readline().decode("ascii").rstrip()
+    if header == "PF":
+        color = True
+    elif header == "Pf":
+        color = False
+    else:
+        raise ValueError(f"Not a valid PFM file: {name} (header={header!r})")
 
+    dim_line = f.readline().decode("ascii")
+    while dim_line.startswith("#"):
         dim_line = f.readline().decode("ascii")
-        while dim_line.startswith("#"):
-            dim_line = f.readline().decode("ascii")
-        dim_match = re.match(r"^(\d+)\s+(\d+)\s*$", dim_line)
-        if not dim_match:
-            raise ValueError(f"Malformed PFM dimension line in {path}: {dim_line!r}")
-        width, height = int(dim_match.group(1)), int(dim_match.group(2))
+    dim_match = re.match(r"^(\d+)\s+(\d+)\s*$", dim_line)
+    if not dim_match:
+        raise ValueError(f"Malformed PFM dimension line in {name}: {dim_line!r}")
+    width, height = int(dim_match.group(1)), int(dim_match.group(2))
 
-        scale = float(f.readline().decode("ascii").rstrip())
-        endian = "<" if scale < 0 else ">"
-        data = np.fromfile(f, endian + "f")
+    scale = float(f.readline().decode("ascii").rstrip())
+    endian = "<" if scale < 0 else ">"
+    data = np.frombuffer(f.read(), dtype=endian + "f")
 
     shape = (height, width, 3) if color else (height, width)
     arr = np.reshape(data, shape)
@@ -42,6 +42,17 @@ def read_pfm(path: Union[str, Path]) -> np.ndarray:
     arr[~np.isfinite(arr)] = 0.0
     arr[arr < 0.0] = 0.0
     return arr
+
+
+def read_pfm_bytes(raw: bytes, name: str = "<bytes>") -> np.ndarray:
+    """Read raw PFM bytes (e.g. from a ZipFile member) into a float32 (H, W) array."""
+    return read_pfm_stream(io.BytesIO(raw), name=name)
+
+
+def read_pfm(path: Union[str, Path]) -> np.ndarray:
+    """Read a binary PFM disparity file into a float32 (H, W) array."""
+    with open(path, "rb") as f:
+        return read_pfm_stream(f, name=str(path))
 
 
 def read_kitti_disp(path: Union[str, Path]) -> np.ndarray:
