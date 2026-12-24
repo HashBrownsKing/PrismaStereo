@@ -36,15 +36,18 @@ if str(ROOT) not in sys.path:
 from training.augmentations import StereoAugmentor
 from training.datasets import (
     BoosterCachedDataset,
+    Middlebury2014ExtraDataset,
     PublicLiteDataset,
     SceneFlowDataset,
     VKITTI2Dataset,
     prepare_booster_cache,
+    prepare_middlebury14_train_cache,
 )
 from training.teacher_distill import PrivilegedMonoTeacher
 from versions.v1_rep_channel_base import PrismaStereoLossV1, PrismaStereoV1, PrismaV1Config
 from versions.v2_optical_ray_transmittance import PrismaStereoLossV2, PrismaStereoV2, PrismaV2Config
 from versions.v3_1_sota_planar_gru import PrismaStereoLossV31, PrismaStereoV31, PrismaV31Config
+from versions.v3_2_dino_border_planar_gru import PrismaStereoLossV32, PrismaStereoV32, PrismaV32Config
 from versions.v3_planar_scan_mirror import PrismaStereoLossV3, PrismaStereoV3, PrismaV3Config
 from versions.v4_pro_evidential_refiner import PrismaStereoLossV4, PrismaStereoV4Pro, PrismaV4Config
 
@@ -66,6 +69,8 @@ def build_version(version: str, max_disp: int = 192) -> Tuple[nn.Module, nn.Modu
         return PrismaStereoV3(PrismaV3Config(max_disp=max_disp)), PrismaStereoLossV3(max_disp=max_disp)
     if v == "v3_1":
         return PrismaStereoV31(PrismaV31Config(max_disp=max_disp)), PrismaStereoLossV31(max_disp=max_disp)
+    if v == "v3_2":
+        return PrismaStereoV32(PrismaV32Config(max_disp=max_disp)), PrismaStereoLossV32(max_disp=max_disp)
     if v in ("v4", "v4_pro"):
         return PrismaStereoV4Pro(PrismaV4Config(max_disp=max_disp)), PrismaStereoLossV4(max_disp=max_disp)
     raise ValueError(f"Unknown version: {version}")
@@ -240,6 +245,7 @@ def run_stage(
     metrics_history: List[Dict[str, Any]],
     best_score_ref: List[float],
     best_general_ref: List[float],
+    use_rich_teacher: bool = False,
     max_steps_override: Optional[int] = None,
 ) -> None:
     save_dir.mkdir(parents=True, exist_ok=True)
@@ -294,9 +300,14 @@ def run_stage(
             targets["left"] = left
 
             if teacher is not None and teacher.enabled:
-                t_mono = teacher.infer(left)
-                if t_mono is not None:
-                    targets["teacher_mono_disp"] = t_mono
+                if use_rich_teacher:
+                    t_rich = teacher.infer_rich(left)
+                    if t_rich is not None:
+                        targets.update(t_rich)
+                else:
+                    t_mono = teacher.infer(left)
+                    if t_mono is not None:
+                        targets["teacher_mono_disp"] = t_mono
 
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda" and use_bf16)):
                 outputs = model(left, right)
@@ -403,29 +414,30 @@ def run_stage(
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="PrismaStereo 3-Stage Ordinary + Non-Lambertian Trainer")
-    p.add_argument("--version", type=str, default="v3_1", choices=["v1", "v2", "v3", "v3_1", "v4"])
+    p.add_argument("--version", type=str, default="v3_2", choices=["v1", "v2", "v3", "v3_1", "v3_2", "v4"])
     p.add_argument("--stage", type=str, default="all", choices=["1", "2", "3", "all", "smoke_test"])
     p.add_argument("--max_disp", type=int, default=192)
     p.add_argument("--crop_h", type=int, default=320)
     p.add_argument("--crop_w", type=int, default=736)
-    p.add_argument("--batch_size", type=int, default=6)
-    p.add_argument("--grad_accum", type=int, default=3)
+    p.add_argument("--batch_size", type=int, default=4)
+    p.add_argument("--grad_accum", type=int, default=4)
     p.add_argument("--num_workers", type=int, default=4)
-    p.add_argument("--epochs_s1", type=int, default=8)
-    p.add_argument("--epochs_s2", type=int, default=22)
+    p.add_argument("--epochs_s1", type=int, default=6)
+    p.add_argument("--epochs_s2", type=int, default=20)
     p.add_argument("--epochs_s3", type=int, default=30)
-    p.add_argument("--lr_s1", type=float, default=3.5e-4)
-    p.add_argument("--lr_s2", type=float, default=2.0e-4)
+    p.add_argument("--lr_s1", type=float, default=2.5e-4)
+    p.add_argument("--lr_s2", type=float, default=1.8e-4)
     p.add_argument("--lr_s3", type=float, default=1.0e-4)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--data_root", type=str, default="/mnt/sda1/liushubin/datasets")
     p.add_argument("--booster_raw", type=str, default="/mnt/sda1/zhangtianxin/data/booster/gt/train/balanced")
+    p.add_argument("--mb14_raw", type=str, default="/mnt/sda1/zhangtianxin/data/middlebury/zip")
     p.add_argument("--public_lite_json", type=str, default="/mnt/sda1/liushubin/ffs_remote/data_public_lite/dataset_index.json")
     p.add_argument("--fs_cache_dir", type=str, default="/mnt/sda1/liushubin/datasets/fs374_teacher_cache")
     p.add_argument("--mono_teacher_ckpt", type=str, default="/mnt/sda1/zhangtianxin/ckpt/mono/depth_anything_v2_vits.pth")
     p.add_argument("--fs_code_dir", type=str, default="/mnt/sda1/zhangtianxin/code/FoundationStereo")
     p.add_argument("--dinov2_repo", type=str, default="/mnt/sda1/liushubin/.cache/torch/hub/facebookresearch_dinov2_main")
-    p.add_argument("--save_dir", type=str, default="/mnt/sda1/liushubin/PrismaStereo/checkpoints/v3_1")
+    p.add_argument("--save_dir", type=str, default="/mnt/sda1/liushubin/PrismaStereo/checkpoints/v3_2")
     p.add_argument("--resume", type=str, default="")
     p.add_argument("--init_from", type=str, default="")
     p.add_argument("--disable_teacher", action="store_true")
@@ -478,13 +490,20 @@ def main() -> int:
         print(f"[WarmStart] Transferred {n_ok}/{n_tot} shape-matched tensors from {args.init_from}", flush=True)
 
     teacher = None
-    if not args.disable_teacher and args.version in ("v3", "v3_1", "v4"):
+    if not args.disable_teacher and args.version in ("v3", "v3_1", "v3_2", "v4"):
         teacher = PrivilegedMonoTeacher(
             ckpt_path=args.mono_teacher_ckpt,
             fs_code_dir=args.fs_code_dir,
             local_dinov2_repo=args.dinov2_repo,
             device=device,
         )
+
+    is_v32 = args.version == "v3_2"
+    is_v31_plus = args.version in ("v3_1", "v3_2")
+    mb14_cache_dir: Optional[Path] = None
+    if is_v32 and args.mb14_raw and Path(args.mb14_raw).exists():
+        print("[Data] Ensuring leak-free Middlebury-2014 indoor train cache (excluding Teddy & Vintage)...", flush=True)
+        mb14_cache_dir = prepare_middlebury14_train_cache(args.mb14_raw, data_root / "middlebury14_train_cache")
 
     # 3. Build All 4 Validation Loaders (Zero Train-Val Leakage)
     booster_val_ds = BoosterCachedDataset(booster_cache_dir, split="val", augmentor=None)
@@ -515,10 +534,12 @@ def main() -> int:
             max_disp=float(args.max_disp),
             enable_specular_synth=True,
             enable_transparent_compositing=True,
-            enable_mirror_compositing=(args.version == "v3_1"),
-            enable_occ_erasing=(args.version == "v3_1"),
-            scale_x_range=(0.48, 1.15) if args.version == "v3_1" else (0.82, 1.15),
-            scale_y_range=(0.48, 1.15) if args.version == "v3_1" else (0.88, 1.15),
+            enable_mirror_compositing=is_v31_plus,
+            enable_dark_glass_compositing=is_v32,
+            enable_occ_erasing=is_v31_plus,
+            p_border_mirror=0.35 if is_v32 else 0.0,
+            scale_x_range=(0.48, 1.15) if is_v31_plus else (0.82, 1.15),
+            scale_y_range=(0.48, 1.15) if is_v31_plus else (0.88, 1.15),
         )
         aug_clean = StereoAugmentor(
             crop_h=args.crop_h,
@@ -527,6 +548,7 @@ def main() -> int:
             enable_specular_synth=True,
             enable_transparent_compositing=False,
             enable_mirror_compositing=False,
+            enable_dark_glass_compositing=False,
             enable_occ_erasing=True,
             p_specular=0.18,
             scale_x_range=(0.62, 1.15),
@@ -534,7 +556,12 @@ def main() -> int:
         )
         b_tr = BoosterCachedDataset(booster_cache_dir, split="train", augmentor=aug_nl, repeat=2, fs_cache_dir=fs_cache)
         p_tr = PublicLiteDataset(args.public_lite_json, split="train", augmentor=aug_clean, fs_cache_dir=fs_cache)
-        smoke_ds = ConcatDataset([b_tr, p_tr])
+        smoke_parts: List[Dataset] = [b_tr, p_tr]
+        if mb14_cache_dir is not None:
+            mb14_tr = Middlebury2014ExtraDataset(mb14_cache_dir, augmentor=aug_clean, repeat=1)
+            if len(mb14_tr) > 0:
+                smoke_parts.append(mb14_tr)
+        smoke_ds = ConcatDataset(smoke_parts)
         if device.type == "cuda":
             torch.cuda.reset_peak_memory_stats()
         run_stage(
@@ -556,6 +583,7 @@ def main() -> int:
             metrics_history=metrics_history,
             best_score_ref=best_score_ref,
             best_general_ref=best_general_ref,
+            use_rich_teacher=is_v32,
             max_steps_override=4,
         )
         peak_gb = torch.cuda.max_memory_allocated() / 1e9 if device.type == "cuda" else 0.0
@@ -565,7 +593,6 @@ def main() -> int:
     stages_to_run = [1, 2, 3] if args.stage == "all" else [int(args.stage)]
     vkitti_dir = data_root / "vkitti2"
     sf_dir = data_root / "sceneflow"
-    is_v31 = args.version == "v3_1"
 
     for st in stages_to_run:
         if st == 1:
@@ -576,11 +603,12 @@ def main() -> int:
                 enable_specular_synth=True,
                 enable_transparent_compositing=False,
                 enable_mirror_compositing=False,
-                enable_occ_erasing=is_v31,
+                enable_dark_glass_compositing=False,
+                enable_occ_erasing=is_v31_plus,
                 p_specular=0.30,
                 p_erasing=0.40,
-                scale_x_range=(0.60, 1.15) if is_v31 else (0.82, 1.15),
-                scale_y_range=(0.60, 1.15) if is_v31 else (0.88, 1.15),
+                scale_x_range=(0.60, 1.15) if is_v31_plus else (0.82, 1.15),
+                scale_y_range=(0.60, 1.15) if is_v31_plus else (0.88, 1.15),
             )
             parts: List[Dataset] = []
             vk = VKITTI2Dataset(vkitti_dir, augmentor=aug_s1)
@@ -613,6 +641,7 @@ def main() -> int:
                 metrics_history=metrics_history,
                 best_score_ref=best_score_ref,
                 best_general_ref=best_general_ref,
+                use_rich_teacher=is_v32,
             )
 
         elif st == 2:
@@ -622,16 +651,19 @@ def main() -> int:
                 max_disp=float(args.max_disp),
                 enable_specular_synth=True,
                 enable_transparent_compositing=True,
-                enable_mirror_compositing=is_v31,
-                enable_occ_erasing=is_v31,
+                enable_mirror_compositing=is_v31_plus,
+                enable_dark_glass_compositing=is_v32,
+                enable_occ_erasing=is_v31_plus,
                 p_specular=0.45,
-                p_transparent=0.30 if is_v31 else 0.35,
-                p_mirror=0.30,
+                p_transparent=0.25 if is_v32 else (0.30 if is_v31_plus else 0.35),
+                p_dark_glass=0.28,
+                p_mirror=0.32 if is_v32 else 0.30,
+                p_border_mirror=0.40 if is_v32 else 0.0,
                 p_erasing=0.40,
-                scale_x_range=(0.48, 1.15) if is_v31 else (0.82, 1.15),
-                scale_y_range=(0.48, 1.15) if is_v31 else (0.88, 1.15),
+                scale_x_range=(0.48, 1.15) if is_v31_plus else (0.82, 1.15),
+                scale_y_range=(0.48, 1.15) if is_v31_plus else (0.88, 1.15),
             )
-            if is_v31:
+            if is_v31_plus:
                 # Joint 50% Non-Lambertian + 50% Clean Ordinary mastery (prevents ordinary-scene drift!)
                 aug_clean = StereoAugmentor(
                     crop_h=args.crop_h,
@@ -640,6 +672,7 @@ def main() -> int:
                     enable_specular_synth=True,
                     enable_transparent_compositing=False,
                     enable_mirror_compositing=False,
+                    enable_dark_glass_compositing=False,
                     enable_occ_erasing=True,
                     p_specular=0.18,
                     p_erasing=0.45,
@@ -651,6 +684,11 @@ def main() -> int:
                     PublicLiteDataset(args.public_lite_json, subsets=("kitti15",), split="train", augmentor=aug_clean, repeat=8, fs_cache_dir=fs_cache),
                     PublicLiteDataset(args.public_lite_json, subsets=("middlebury_q", "eth3d"), split="train", augmentor=aug_clean, repeat=20, fs_cache_dir=fs_cache),
                 ]
+                if mb14_cache_dir is not None:
+                    mb14_s2 = Middlebury2014ExtraDataset(mb14_cache_dir, augmentor=aug_clean, repeat=10)
+                    if len(mb14_s2) > 0:
+                        print(f"[Stage 2 Data] Added leak-free Middlebury-2014 Extra={len(mb14_s2)} samples", flush=True)
+                        parts.append(mb14_s2)
                 vk_nl = VKITTI2Dataset(vkitti_dir, augmentor=aug_nonlam)
                 sf_nl = SceneFlowDataset(sf_dir, augmentor=aug_nonlam)
                 vk_cl = VKITTI2Dataset(vkitti_dir, augmentor=aug_clean)
@@ -690,6 +728,7 @@ def main() -> int:
                 metrics_history=metrics_history,
                 best_score_ref=best_score_ref,
                 best_general_ref=best_general_ref,
+                use_rich_teacher=is_v32,
             )
 
         elif st == 3:
@@ -699,16 +738,19 @@ def main() -> int:
                 max_disp=float(args.max_disp),
                 enable_specular_synth=True,
                 enable_transparent_compositing=True,
-                enable_mirror_compositing=is_v31,
-                enable_occ_erasing=is_v31,
+                enable_mirror_compositing=is_v31_plus,
+                enable_dark_glass_compositing=is_v32,
+                enable_occ_erasing=is_v31_plus,
                 p_specular=0.30,
-                p_transparent=0.20 if is_v31 else 0.25,
-                p_mirror=0.25,
+                p_transparent=0.18 if is_v32 else (0.20 if is_v31_plus else 0.25),
+                p_dark_glass=0.24,
+                p_mirror=0.28 if is_v32 else 0.25,
+                p_border_mirror=0.40 if is_v32 else 0.0,
                 p_erasing=0.35,
-                scale_x_range=(0.48, 1.15) if is_v31 else (0.82, 1.15),
-                scale_y_range=(0.48, 1.15) if is_v31 else (0.88, 1.15),
+                scale_x_range=(0.48, 1.15) if is_v31_plus else (0.82, 1.15),
+                scale_y_range=(0.48, 1.15) if is_v31_plus else (0.88, 1.15),
             )
-            # For V3.1, NEVER paste synthetic glass/mirror rectangles onto real KITTI / Middlebury / ETH3D!
+            # For V3.1/V3.2, NEVER paste synthetic glass/mirror rectangles onto real KITTI / Middlebury / ETH3D!
             aug_s3_real_clean = (
                 StereoAugmentor(
                     crop_h=args.crop_h,
@@ -717,26 +759,32 @@ def main() -> int:
                     enable_specular_synth=True,
                     enable_transparent_compositing=False,
                     enable_mirror_compositing=False,
+                    enable_dark_glass_compositing=False,
                     enable_occ_erasing=True,
                     p_specular=0.15,
                     p_erasing=0.40,
                     scale_x_range=(0.65, 1.15),
                     scale_y_range=(0.65, 1.15),
                 )
-                if is_v31
+                if is_v31_plus
                 else aug_s3_nl
             )
             parts = [
-                BoosterCachedDataset(booster_cache_dir, split="train", augmentor=aug_s3_nl, repeat=16 if is_v31 else 20, fs_cache_dir=fs_cache),
-                PublicLiteDataset(args.public_lite_json, subsets=("kitti15",), split="train", augmentor=aug_s3_real_clean, repeat=12 if is_v31 else 10, fs_cache_dir=fs_cache),
-                PublicLiteDataset(args.public_lite_json, subsets=("middlebury_q", "eth3d"), split="train", augmentor=aug_s3_real_clean, repeat=30 if is_v31 else 25, fs_cache_dir=fs_cache),
+                BoosterCachedDataset(booster_cache_dir, split="train", augmentor=aug_s3_nl, repeat=16 if is_v31_plus else 20, fs_cache_dir=fs_cache),
+                PublicLiteDataset(args.public_lite_json, subsets=("kitti15",), split="train", augmentor=aug_s3_real_clean, repeat=12 if is_v31_plus else 10, fs_cache_dir=fs_cache),
+                PublicLiteDataset(args.public_lite_json, subsets=("middlebury_q", "eth3d"), split="train", augmentor=aug_s3_real_clean, repeat=30 if is_v31_plus else 25, fs_cache_dir=fs_cache),
             ]
+            if mb14_cache_dir is not None:
+                mb14_s3 = Middlebury2014ExtraDataset(mb14_cache_dir, augmentor=aug_s3_real_clean, repeat=12)
+                if len(mb14_s3) > 0:
+                    print(f"[Stage 3 Data] Added leak-free Middlebury-2014 Extra={len(mb14_s3)} samples", flush=True)
+                    parts.append(mb14_s3)
             vk = VKITTI2Dataset(vkitti_dir, augmentor=aug_s3_real_clean)
             sf = SceneFlowDataset(sf_dir, augmentor=aug_s3_real_clean)
             if len(vk) > 0:
                 parts.append(SubsampleDataset(vk, max_samples=1500, seed=args.seed + 4))
             if len(sf) > 0:
-                parts.append(SubsampleDataset(sf, max_samples=2000 if is_v31 else 1500, seed=args.seed + 5))
+                parts.append(SubsampleDataset(sf, max_samples=2000 if is_v31_plus else 1500, seed=args.seed + 5))
             train_ds = ConcatDataset(parts)
             run_stage(
                 stage_idx=3,
@@ -757,6 +805,7 @@ def main() -> int:
                 metrics_history=metrics_history,
                 best_score_ref=best_score_ref,
                 best_general_ref=best_general_ref,
+                use_rich_teacher=is_v32,
             )
 
     print(

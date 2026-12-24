@@ -26,6 +26,9 @@ BOOSTER_VAL_SCENES = {
     "Vodka",
 }
 
+# Strictly excluded validation scenes from PublicLite Middlebury-Q split (zero train-val leakage!)
+MIDDLEBURY14_VAL_FORBIDDEN = {"Teddy", "Vintage"}
+
 
 def get_booster_fs_cache_relpath(scene: str, left_path: Path) -> Path:
     """Deterministic cache relative path for Booster train pairs."""
@@ -368,6 +371,127 @@ class SceneFlowDataset(Dataset):
         left_u8 = read_rgb_uint8(l_p)
         right_u8 = read_rgb_uint8(r_p)
         disp = read_pfm(d_p)
+        if self.augmentor is not None:
+            return self.augmentor(left_u8, right_u8, disp, None)
+        return {
+            "left": torch.from_numpy((left_u8.astype(np.float32) / 255.0).transpose(2, 0, 1).copy()),
+            "right": torch.from_numpy((right_u8.astype(np.float32) / 255.0).transpose(2, 0, 1).copy()),
+            "disp_gt": torch.from_numpy(disp[None, ...].copy()),
+        }
+
+
+def prepare_middlebury14_train_cache(
+    mb14_raw_dir: str | Path,
+    cache_dir: str | Path,
+    max_width: int = 960,
+) -> Path:
+    """Cache Middlebury-2014 full-res indoor scenes (incl. E/L lighting pairs) at fast training resolution.
+
+    Strictly skips validation scenes (`Teddy`, `Vintage`) so Middlebury-Q-Val remains 100% leak-free.
+    """
+    src_root = Path(mb14_raw_dir)
+    dst_root = Path(cache_dir)
+    dst_root.mkdir(parents=True, exist_ok=True)
+    ready_file = dst_root / "_READY.json"
+    if ready_file.exists():
+        return dst_root
+    if not src_root.exists():
+        return dst_root
+
+    cached_scenes: List[str] = []
+    cached_pairs = 0
+    for scene_dir in sorted(p for p in src_root.iterdir() if p.is_dir()):
+        base_name = scene_dir.name.replace("-perfect", "").replace("-imperfect", "")
+        if any(f.lower() in base_name.lower() for f in MIDDLEBURY14_VAL_FORBIDDEN):
+            continue
+        im0_p = scene_dir / "im0.png"
+        disp_p = scene_dir / "disp0.pfm"
+        if not (im0_p.exists() and disp_p.exists()):
+            continue
+
+        right_variants = [scene_dir / n for n in ("im1.png", "im1E.png", "im1L.png") if (scene_dir / n).exists()]
+        if not right_variants:
+            continue
+
+        out_scene = dst_root / scene_dir.name
+        out_scene.mkdir(parents=True, exist_ok=True)
+        raw_disp = read_pfm(disp_p)
+        orig_h, orig_w = raw_disp.shape[:2]
+        scale = min(1.0, float(max_width) / float(orig_w))
+        new_w = max(320, int(round(orig_w * scale)))
+        new_h = max(240, int(round(orig_h * scale)))
+        actual_sx = float(new_w) / float(orig_w)
+
+        out_disp = out_scene / "disp0.npy"
+        if not out_disp.exists():
+            disp_r = np.array(
+                Image.fromarray(raw_disp, mode="F").resize((new_w, new_h), Image.Resampling.NEAREST),
+                dtype=np.float32,
+            ) * actual_sx
+            disp_r[~np.isfinite(disp_r)] = 0.0
+            disp_r[disp_r < 0.0] = 0.0
+            np.save(out_disp, disp_r)
+
+        out_im0 = out_scene / "im0.png"
+        if not out_im0.exists():
+            with Image.open(im0_p) as im:
+                im.convert("RGB").resize((new_w, new_h), Image.Resampling.BILINEAR).save(out_im0)
+
+        for r_src in right_variants:
+            out_r = out_scene / r_src.name
+            if not out_r.exists():
+                with Image.open(r_src) as im:
+                    im.convert("RGB").resize((new_w, new_h), Image.Resampling.BILINEAR).save(out_r)
+            cached_pairs += 1
+        cached_scenes.append(scene_dir.name)
+
+    ready_file.write_text(
+        json.dumps({"scenes": cached_scenes, "pairs": cached_pairs, "max_width": max_width}, indent=2),
+        encoding="utf-8",
+    )
+    return dst_root
+
+
+class Middlebury2014ExtraDataset(Dataset):
+    """Leak-free Middlebury-2014 indoor multi-lighting stereo dataset (strictly excludes Teddy & Vintage)."""
+
+    def __init__(
+        self,
+        cache_dir: str | Path,
+        augmentor: Optional[Callable] = None,
+        repeat: int = 1,
+    ) -> None:
+        self.augmentor = augmentor
+        self.samples: List[Dict[str, Any]] = []
+        root = Path(cache_dir)
+        if not root.exists():
+            return
+
+        for scene_dir in sorted(p for p in root.iterdir() if p.is_dir()):
+            for forbidden in MIDDLEBURY14_VAL_FORBIDDEN:
+                assert forbidden.lower() not in scene_dir.name.lower(), (
+                    f"Middlebury validation leakage detected: {scene_dir.name}"
+                )
+            im0_p = scene_dir / "im0.png"
+            disp_p = scene_dir / "disp0.npy"
+            if not (im0_p.exists() and disp_p.exists()):
+                continue
+            for r_name in ("im1.png", "im1E.png", "im1L.png"):
+                im1_p = scene_dir / r_name
+                if im1_p.exists():
+                    self.samples.append({"scene": scene_dir.name, "left": im0_p, "right": im1_p, "disp": disp_p})
+
+        if repeat > 1 and self.samples:
+            self.samples = self.samples * repeat
+
+    def __len__(self) -> int:
+        return len(self.samples)
+
+    def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
+        s = self.samples[idx]
+        left_u8 = read_rgb_uint8(s["left"])
+        right_u8 = read_rgb_uint8(s["right"])
+        disp = np.load(s["disp"]).astype(np.float32)
         if self.augmentor is not None:
             return self.augmentor(left_u8, right_u8, disp, None)
         return {

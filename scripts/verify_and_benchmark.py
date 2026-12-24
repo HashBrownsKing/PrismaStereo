@@ -26,6 +26,18 @@ if str(ROOT) not in sys.path:
 from versions.v1_rep_channel_base import PrismaStereoLossV1, PrismaStereoV1, PrismaV1Config
 from versions.v2_optical_ray_transmittance import PrismaStereoLossV2, PrismaStereoV2, PrismaV2Config
 from versions.v3_1_sota_planar_gru import PrismaStereoLossV31, PrismaStereoV31, PrismaV31Config
+from versions.v3_1_sota_planar_gru.modules import (
+    MirrorProtectedSubpixelGRU,
+    SpecularGatedCostVolume,
+)
+from versions.v3_2_dino_border_planar_gru import (
+    BoundaryAnchoredPlanarScanV3,
+    PrismaStereoLossV32,
+    PrismaStereoV32,
+    PrismaV32Config,
+    SpecularGatedCostVolumeV32,
+    VectorizedMirrorProtectedSubpixelGRU,
+)
 from versions.v3_planar_scan_mirror import (
     PrismaStereoLossV3,
     PrismaStereoV3,
@@ -53,6 +65,74 @@ def verify_parallel_associative_scan() -> float:
     max_err = (y_parallel - y_seq).abs().max().item()
     assert max_err < 1e-5, f"Parallel scan mismatch: max_err={max_err}"
     return max_err
+
+
+def verify_bgps_v3_border_mirror() -> float:
+    """Verify BGPS-v3 blocks vertical border false anchors on a Bedroom-style full-height tilted mirror."""
+    bgps = BoundaryAnchoredPlanarScanV3(max_disp_eighth=24.0, ref_scan_len=64.0).eval()
+    h, w = 40, 64
+    yy, xx = torch.meshgrid(torch.arange(h, dtype=torch.float32), torch.arange(w, dtype=torch.float32), indexing="ij")
+    # True tilted 3D plane across whole image: d(x, y) = 10.0 + 0.08 * x
+    d_true = (10.0 + 0.08 * xx).view(1, 1, h, w)
+    # Full-height mirror spanning y in [0, h) (touches BOTH top & bottom borders!) and x in [16, 48)
+    mirror_mask = ((xx >= 16) & (xx < 48)).float().view(1, 1, h, w)
+    # Mirror interior has severely corrupted virtual reflection disparity (2.0 instead of ~12.5)
+    disp_obs = torch.where(mirror_mask > 0.5, torch.full_like(d_true, 2.0), d_true)
+    p_tom = torch.where(mirror_mask > 0.5, torch.full_like(d_true, 0.98), torch.full_like(d_true, 0.02))
+    edge_prob = torch.zeros_like(d_true)
+    # Normal matching true plane slope dx = 0.08
+    normal_8 = torch.zeros(1, 3, h, w)
+    normal_8[:, 0] = -0.08 / float(bgps.slope_scale.item())
+    normal_8[:, 2] = 1.0
+    normal_8 = normal_8 / (normal_8.norm(dim=1, keepdim=True) + 1e-6)
+    unc_8 = torch.zeros_like(d_true)
+    spec_8 = torch.zeros_like(d_true)
+    anchor_w = (1.0 - p_tom) + 1e-3
+    # Deliberately give biased mono prior to confirm horizontal frames carry the mirror plane cleanly
+    disp_mono = torch.full_like(d_true, 6.0)
+
+    with torch.no_grad():
+        out = bgps(disp_obs, disp_mono, normal_8, p_tom, edge_prob, unc_8, spec_8, anchor_w)
+    disp_scan = out["disp_scan_8"]
+    # Evaluate inside the full-height mirror interior (including y=0 and y=h-1!)
+    mirror_err = (disp_scan - d_true).abs()[mirror_mask > 0.5].mean().item()
+    assert mirror_err < 0.25, f"BGPS-v3 border mirror leakage detected! mirror_mae={mirror_err:.4f}"
+    return mirror_err
+
+
+def verify_v32_vectorized_equivalence() -> Tuple[float, float]:
+    """Verify chunk-vectorized cost volume & vectorized MP-GRU-v2 match V3.1 scalar loops to <1e-5."""
+    torch.manual_seed(7)
+    b, c, h, w = 1, 96, 20, 32
+    d_q = 48
+
+    # 1. SpecularGatedCostVolumeV32 vs V3.1 loop
+    cv_ref = SpecularGatedCostVolume(c, d_q, groups=8).eval()
+    cv_vec = SpecularGatedCostVolumeV32(c, d_q, groups=8, chunk_size=6).eval()
+    cv_vec.load_state_dict(cv_ref.state_dict(), strict=True)
+    fl, fr = torch.randn(b, c, h, w), torch.randn(b, c, h, w)
+    sl, sr = torch.rand(b, 1, h, w), torch.rand(b, 1, h, w)
+    with torch.no_grad():
+        cost_err = (cv_ref(fl, fr, sl, sr) - cv_vec(fl, fr, sl, sr)).abs().max().item()
+    assert cost_err < 1e-5, f"CostVolumeV32 mismatch: {cost_err}"
+
+    # 2. VectorizedMirrorProtectedSubpixelGRU vs V3.1 loop
+    gru_ref = MirrorProtectedSubpixelGRU(feat_ch=96, agg_ch=112, gru_iters=2).eval()
+    gru_vec = VectorizedMirrorProtectedSubpixelGRU(feat_ch=96, agg_ch=112, gru_iters=2).eval()
+    gru_vec.load_state_dict(gru_ref.state_dict(), strict=True)
+    agg = torch.randn(b, 112, h, w)
+    cprob = torch.softmax(torch.randn(b, d_q, h, w), dim=1)
+    d_init = torch.rand(b, 1, h, w) * 16.0
+    d_plan = torch.rand(b, 1, h, w) * 16.0
+    norm = torch.randn(b, 3, h, w)
+    norm = norm / (norm.norm(dim=1, keepdim=True) + 1e-6)
+    p_tom, p_mir, unc, trans = (torch.rand(b, 1, h, w) for _ in range(4))
+    with torch.no_grad():
+        s_ref = gru_ref(fl, fr, agg, cprob, d_init, d_plan, norm, p_tom, p_mir, unc, trans, float(d_q))[-1]
+        s_vec = gru_vec(fl, fr, agg, cprob, d_init, d_plan, norm, p_tom, p_mir, unc, trans, float(d_q))[-1]
+        gru_err = (s_ref - s_vec).abs().max().item()
+    assert gru_err < 1e-5, f"Vectorized MP-GRU mismatch: {gru_err}"
+    return cost_err, gru_err
 
 
 def count_macs(model: nn.Module, left: torch.Tensor, right: torch.Tensor) -> int:
@@ -93,6 +173,9 @@ def make_synthetic_targets(left: torch.Tensor) -> Dict[str, torch.Tensor]:
     spec_gt = (torch.rand(b, 1, h, w) > 0.85).float()
     teacher_mono = disp_gt * 0.8 + 2.0
     fs_teacher = (disp_gt + torch.randn_like(disp_gt) * 0.5).clamp(min=1.0, max=190.0)
+    h8, w8 = max(1, h // 8), max(1, w // 8)
+    h16, w16 = max(1, h // 16), max(1, w // 16)
+    h32, w32 = max(1, h // 32), max(1, w // 32)
     return {
         "left": left,
         "disp_gt": disp_gt,
@@ -101,6 +184,9 @@ def make_synthetic_targets(left: torch.Tensor) -> Dict[str, torch.Tensor]:
         "tom_mask": tom_mask,
         "specular_gt": spec_gt,
         "teacher_mono_disp": teacher_mono,
+        "teacher_dpt_f8": torch.randn(b, 64, h8, w8),
+        "teacher_dpt_f16": torch.randn(b, 64, h16, w16),
+        "teacher_dino_f32": torch.randn(b, 384, h32, w32),
         "fs_teacher_disp": fs_teacher,
     }
 
@@ -150,6 +236,8 @@ def verify_version(
     model.eval()
     deploy_model = copy.deepcopy(model).eval()
     deploy_model.switch_to_deploy()
+    if hasattr(deploy_model, "distill_adapters"):
+        assert deploy_model.distill_adapters is None, f"{name}: distill_adapters must be stripped on switch_to_deploy!"
     deploy_params = sum(p.numel() for p in deploy_model.parameters())
 
     with torch.no_grad():
@@ -233,12 +321,17 @@ def main() -> int:
 
     scan_err = verify_parallel_associative_scan()
     print(f"[PASS] Parallel Associative Prefix Scan (L=120) max_abs_err = {scan_err:.3e} (< 1e-5)")
+    border_err = verify_bgps_v3_border_mirror()
+    print(f"[PASS] BGPS-v3 Border-Touching Full-Height Mirror MAE = {border_err:.4f} px (< 0.25)")
+    cost_err, gru_err = verify_v32_vectorized_equivalence()
+    print(f"[PASS] V3.2 Vectorized CostVol/MP-GRU exactness = {cost_err:.3e} / {gru_err:.3e} (< 1e-5)")
 
     specs = [
         ("V1 (Rep-Channel Base)", PrismaStereoV1, PrismaV1Config, PrismaStereoLossV1),
         ("V2 (+DMP-Stem +RTD-Head)", PrismaStereoV2, PrismaV2Config, PrismaStereoLossV2),
         ("V3 (+Mono/WLS +BGPS Flagship)", PrismaStereoV3, PrismaV3Config, PrismaStereoLossV3),
         ("V3.1 (+4Scale/CEPA/BGPSv2/MP-GRU)", PrismaStereoV31, PrismaV31Config, PrismaStereoLossV31),
+        ("V3.2 (+DINOv2/BGPSv3/VecGRU/Half)", PrismaStereoV32, PrismaV32Config, PrismaStereoLossV32),
         ("V4-Pro (+CEPA +Evidential NIG)", PrismaStereoV4Pro, PrismaV4Config, PrismaStereoLossV4),
     ]
 

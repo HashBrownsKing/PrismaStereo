@@ -56,10 +56,13 @@ class StereoAugmentor:
         enable_specular_synth: bool = True,
         enable_transparent_compositing: bool = False,
         enable_mirror_compositing: bool = False,
+        enable_dark_glass_compositing: bool = False,
         enable_occ_erasing: bool = False,
         p_specular: float = 0.40,
         p_transparent: float = 0.30,
         p_mirror: float = 0.25,
+        p_dark_glass: float = 0.28,
+        p_border_mirror: float = 0.0,
         p_erasing: float = 0.40,
         scale_x_range: Tuple[float, float] = (0.82, 1.15),
         scale_y_range: Tuple[float, float] = (0.88, 1.15),
@@ -70,10 +73,13 @@ class StereoAugmentor:
         self.enable_specular_synth = enable_specular_synth
         self.enable_transparent_compositing = enable_transparent_compositing
         self.enable_mirror_compositing = enable_mirror_compositing
+        self.enable_dark_glass_compositing = enable_dark_glass_compositing
         self.enable_occ_erasing = enable_occ_erasing
         self.p_specular = p_specular
         self.p_transparent = p_transparent
         self.p_mirror = p_mirror
+        self.p_dark_glass = p_dark_glass
+        self.p_border_mirror = p_border_mirror
         self.p_erasing = p_erasing
         self.scale_x_range = scale_x_range
         self.scale_y_range = scale_y_range
@@ -238,9 +244,23 @@ class StereoAugmentor:
         h, w = disp_fg.shape
         pw = random.randint(int(0.18 * w), int(0.46 * w))
         ph = random.randint(int(0.25 * h), int(0.62 * h))
-        x0 = random.randint(int(0.16 * w), max(int(0.16 * w), w - pw - 16))
-        y0 = random.randint(12, max(12, h - ph - 12))
-        x1, y1 = x0 + pw, y0 + ph
+        touch_vertical_border = self.p_border_mirror > 0.0 and random.random() < self.p_border_mirror
+        if touch_vertical_border:
+            # Bedroom-style full-height wardrobe mirror reaching top and/or bottom image border!
+            mode = random.choice(["both", "top", "bottom"])
+            x0 = random.randint(int(0.18 * w), max(int(0.18 * w), w - pw - 20))
+            if mode == "both":
+                y0, y1 = 0, h
+            elif mode == "top":
+                y0, y1 = 0, random.randint(int(0.55 * h), h)
+            else:
+                y0, y1 = random.randint(0, int(0.45 * h)), h
+            ph = y1 - y0
+        else:
+            x0 = random.randint(int(0.16 * w), max(int(0.16 * w), w - pw - 16))
+            y0 = random.randint(12, max(12, h - ph - 12))
+            y1 = y0 + ph
+        x1 = x0 + pw
 
         roi = disp_fg[y0:y1, x0:x1]
         valid_roi = roi[roi > 0.0]
@@ -278,11 +298,13 @@ class StereoAugmentor:
             dtype=np.float32,
         ).reshape(1, 1, 3)
         bw = 4
+        top_bw = 0 if (touch_vertical_border and y0 == 0) else bw
+        bot_bw = 0 if (touch_vertical_border and y1 == h) else bw
 
-        # Composite Left view: solid frame + interior virtual reflection
+        # Composite Left view: solid frame (only on non-border sides) + interior virtual reflection
         left_out = left_f.copy()
         left_out[y0:y1, x0:x1] = frame_color
-        left_out[y0 + bw : y1 - bw, x0 + bw : x1 - bw] = virt_rgb[bw : ph - bw, bw : pw - bw]
+        left_out[y0 + top_bw : y1 - bot_bw, x0 + bw : x1 - bw] = virt_rgb[top_bw : ph - bot_bw, bw : pw - bw]
 
         # Composite Right view: frame at true d_center, interior reflected texture shifted by far d_virt
         right_out = right_f.copy()
@@ -294,24 +316,139 @@ class StereoAugmentor:
         if vx1 > vx0:
             right_out[y0:y1, vx0:vx1] = frame_color
 
-            # Interior pixels in right view see virtual reflection shifted by (d_center - d_virt) inside the aperture
             ivx0 = max(0, rx0 + bw)
             ivx1 = min(w, rx1 - bw)
             if ivx1 > ivx0:
                 delta_shift = int(round(d_center - d_virt))
-                # Map right x inside mirror aperture to source virtual column
                 cols = np.arange(ivx0, ivx1) - rx0
                 src_cols = np.clip(cols - delta_shift, 0, pw - 1)
-                right_out[y0 + bw : y1 - bw, ivx0:ivx1] = virt_rgb[bw : ph - bw, src_cols]
+                right_out[y0 + top_bw : y1 - bot_bw, ivx0:ivx1] = virt_rgb[top_bw : ph - bot_bw, src_cols]
 
         new_disp_fg = disp_fg.copy()
         new_disp_fg[y0:y1, x0:x1] = d_plane
         new_disp_bg = disp_bg.copy()
         new_disp_bg[y0:y1, x0:x1] = d_virt
         new_tom = tom_mask.copy()
-        # Keep 4px frame as Lambertian anchor (0), interior as Mirror (3)
+        # Keep frame sides as Lambertian anchor (0), interior (including open top/bottom edges) as Mirror (3)
         new_tom[y0:y1, x0:x1] = 0
-        new_tom[y0 + bw : y1 - bw, x0 + bw : x1 - bw] = 3
+        new_tom[y0 + top_bw : y1 - bot_bw, x0 + bw : x1 - bw] = 3
+        new_fs = fs_disp.copy() if fs_disp is not None else None
+        if new_fs is not None:
+            new_fs[y0:y1, x0:x1] = 0.0
+
+        return left_out, right_out, new_disp_fg, new_disp_bg, new_tom, new_fs
+
+    def _inject_dark_glass_pane(
+        self,
+        left_f: np.ndarray,
+        right_f: np.ndarray,
+        disp_fg: np.ndarray,
+        disp_bg: np.ndarray,
+        tom_mask: np.ndarray,
+        fs_disp: Optional[np.ndarray] = None,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray]]:
+        """Oven2/TV-style dark smoked semi-transparent + semi-reflective glass door physical synthesis.
+
+        Combines darkened transmitted interior (I_bg at original disparity) + faint virtual room reflection
+        (I_refl at far virtual disparity d_virt) + dark metallic bezel/handle bar at true glass disparity d_plane.
+        """
+        if not self.enable_dark_glass_compositing or random.random() > self.p_dark_glass:
+            return left_f, right_f, disp_fg, disp_bg, tom_mask, fs_disp
+
+        h, w = disp_fg.shape
+        pw = random.randint(int(0.24 * w), int(0.55 * w))
+        ph = random.randint(int(0.30 * h), int(0.68 * h))
+        x0 = random.randint(int(0.14 * w), max(int(0.14 * w), w - pw - 14))
+        y0 = random.randint(8, max(8, h - ph - 8))
+        x1, y1 = x0 + pw, y0 + ph
+
+        roi = disp_fg[y0:y1, x0:x1]
+        valid_roi = roi[roi > 0.0]
+        if valid_roi.size < 64:
+            return left_f, right_f, disp_fg, disp_bg, tom_mask, fs_disp
+
+        bg_p85 = float(np.percentile(valid_roi, 85))
+        d_center = min(self.max_disp - 12.0, bg_p85 + random.uniform(10.0, 34.0))
+        if d_center <= bg_p85 + 5.0 or d_center >= self.max_disp - 4.0:
+            return left_f, right_f, disp_fg, disp_bg, tom_mask, fs_disp
+
+        d_virt = float(np.clip(d_center * random.uniform(0.20, 0.55), 2.0, d_center - 8.0))
+        sx = random.uniform(-0.07, 0.07)
+        sy = random.uniform(-0.05, 0.05)
+        yy, xx = np.mgrid[y0:y1, x0:x1].astype(np.float32)
+        d_plane = np.clip(
+            d_center + sx * (xx - 0.5 * (x0 + x1)) + sy * (yy - 0.5 * (y0 + y1)),
+            bg_p85 + 3.0,
+            self.max_disp - 2.0,
+        )
+
+        # Dark smoked glass optical parameters: dimmed transmission + faint virtual reflection + dark tint
+        tau_trans = random.uniform(0.12, 0.38)
+        rho_refl = random.uniform(0.14, 0.36)
+        dark_base = np.array(
+            [random.uniform(0.02, 0.08), random.uniform(0.02, 0.08), random.uniform(0.03, 0.10)],
+            dtype=np.float32,
+        ).reshape(1, 1, 3)
+
+        src_x0 = random.randint(0, max(0, w - pw))
+        src_y0 = random.randint(0, max(0, h - ph))
+        refl_rgb = left_f[src_y0 : src_y0 + ph, src_x0 : src_x0 + pw][:, ::-1, :].copy()
+
+        # Subtle metallic bezel + optional horizontal oven handle bar at true foreground disparity
+        bezel_color = np.array(
+            [random.uniform(0.05, 0.25), random.uniform(0.05, 0.25), random.uniform(0.06, 0.28)],
+            dtype=np.float32,
+        ).reshape(1, 1, 3)
+        bw = random.randint(4, 7)
+        has_handle = random.random() < 0.60
+        hy0 = y0 + bw + random.randint(4, max(5, ph // 6))
+        hy1 = min(y1 - bw, hy0 + random.randint(4, 8))
+        handle_color = np.array(
+            [random.uniform(0.55, 0.85), random.uniform(0.55, 0.85), random.uniform(0.58, 0.88)],
+            dtype=np.float32,
+        ).reshape(1, 1, 3)
+
+        left_out = left_f.copy()
+        left_glass_l = np.clip(tau_trans * left_f[y0:y1, x0:x1] + rho_refl * refl_rgb + dark_base, 0.0, 1.0)
+        left_out[y0:y1, x0:x1] = bezel_color
+        left_out[y0 + bw : y1 - bw, x0 + bw : x1 - bw] = left_glass_l[bw : ph - bw, bw : pw - bw]
+        if has_handle and hy1 > hy0:
+            left_out[hy0:hy1, x0 + bw + 4 : x1 - bw - 4] = handle_color
+
+        right_out = right_f.copy()
+        shift_fg = int(round(d_center))
+        rx0 = x0 - shift_fg
+        rx1 = x1 - shift_fg
+        vx0 = max(0, rx0)
+        vx1 = min(w, rx1)
+        if vx1 > vx0:
+            right_out[y0:y1, vx0:vx1] = bezel_color
+            ivx0 = max(0, rx0 + bw)
+            ivx1 = min(w, rx1 - bw)
+            if ivx1 > ivx0:
+                delta_shift = int(round(d_center - d_virt))
+                cols = np.arange(ivx0, ivx1) - rx0
+                src_cols = np.clip(cols - delta_shift, 0, pw - 1)
+                right_out[y0 + bw : y1 - bw, ivx0:ivx1] = np.clip(
+                    tau_trans * right_f[y0 + bw : y1 - bw, ivx0:ivx1]
+                    + rho_refl * refl_rgb[bw : ph - bw, src_cols]
+                    + dark_base,
+                    0.0,
+                    1.0,
+                )
+            if has_handle and hy1 > hy0:
+                hvx0 = max(0, rx0 + bw + 4)
+                hvx1 = min(w, rx1 - bw - 4)
+                if hvx1 > hvx0:
+                    right_out[hy0:hy1, hvx0:hvx1] = handle_color
+
+        new_disp_bg = disp_bg.copy()
+        new_disp_bg[y0:y1, x0:x1] = disp_fg[y0:y1, x0:x1]
+        new_disp_fg = disp_fg.copy()
+        new_disp_fg[y0:y1, x0:x1] = d_plane
+        new_tom = tom_mask.copy()
+        new_tom[y0:y1, x0:x1] = 0
+        new_tom[y0 + bw : y1 - bw, x0 + bw : x1 - bw] = 2  # Transparent / semi-reflective glass
         new_fs = fs_disp.copy() if fs_disp is not None else None
         if new_fs is not None:
             new_fs[y0:y1, x0:x1] = 0.0
@@ -385,6 +522,9 @@ class StereoAugmentor:
             left_f, right_f, disp, tom_mask
         )
         left_f, right_f, disp, disp_bg, tom_mask, fs_teacher_disp = self._inject_transparent_pane(
+            left_f, right_f, disp, disp_bg, tom_mask, fs_teacher_disp
+        )
+        left_f, right_f, disp, disp_bg, tom_mask, fs_teacher_disp = self._inject_dark_glass_pane(
             left_f, right_f, disp, disp_bg, tom_mask, fs_teacher_disp
         )
         left_f, right_f, disp, disp_bg, tom_mask, fs_teacher_disp = self._inject_mirror_pane(

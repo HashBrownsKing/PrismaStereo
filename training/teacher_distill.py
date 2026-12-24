@@ -6,7 +6,7 @@ import math
 import os
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import Dict, Optional
 
 import torch
 import torch.nn as nn
@@ -119,3 +119,66 @@ class PrivilegedMonoTeacher(nn.Module):
             rel_depth = rel_depth.unsqueeze(1)
         rel_depth = F.interpolate(rel_depth.float(), size=(h, w), mode="bilinear", align_corners=False)
         return rel_depth.clamp(min=0.0)
+
+    @torch.no_grad()
+    def infer_rich(self, left_rgb_01: torch.Tensor) -> Optional[Dict[str, torch.Tensor]]:
+        """Single-pass extraction of relative depth + multi-scale DPT (1/8, 1/16) & DINOv2 (1/32) features.
+
+        Runs strictly on the already-loaded frozen Depth Anything V2 ViT-S (zero extra GPU parameters).
+        """
+        if not self.enabled or self.model is None:
+            return None
+
+        _, _, h, w = left_rgb_01.shape
+        th = max(14, int(math.ceil(h / 14.0)) * 14)
+        tw = max(14, int(math.ceil(w / 14.0)) * 14)
+
+        x = F.interpolate(left_rgb_01, size=(th, tw), mode="bilinear", align_corners=False)
+        x = (x - self.mean.to(x.dtype)) / self.std.to(x.dtype)
+
+        use_amp = left_rgb_01.is_cuda
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+            vit_feats = self.model.pretrained.get_intermediate_layers(x, 4, return_class_token=True)
+            patch_size = self.model.pretrained.patch_size
+            patch_h, patch_w = th // patch_size, tw // patch_size
+
+            # Semantic DINOv2 ViT-S final-layer patch tokens: (B, 384, patch_h, patch_w)
+            last_tokens = vit_feats[-1][0]
+            dino_tokens = last_tokens.permute(0, 2, 1).reshape(x.shape[0], last_tokens.shape[-1], patch_h, patch_w)
+
+            # Run DPT head once to recover both multi-scale fused features (path_2, path_3) and exact rel_depth
+            dpt = self.model.depth_head
+            proj_layers = []
+            for i, feat in enumerate(vit_feats):
+                if dpt.use_clstoken:
+                    tok, cls_tok = feat[0], feat[1]
+                    tok = dpt.readout_projects[i](torch.cat((tok, cls_tok.unsqueeze(1).expand_as(tok)), -1))
+                else:
+                    tok = feat[0]
+                tok_2d = tok.permute(0, 2, 1).reshape(tok.shape[0], tok.shape[-1], patch_h, patch_w)
+                proj_layers.append(dpt.resize_layers[i](dpt.projects[i](tok_2d)))
+
+            l1, l2, l3, l4 = proj_layers
+            l1_rn = dpt.scratch.layer1_rn(l1)
+            l2_rn = dpt.scratch.layer2_rn(l2)
+            l3_rn = dpt.scratch.layer3_rn(l3)
+            l4_rn = dpt.scratch.layer4_rn(l4)
+
+            path_4 = dpt.scratch.refinenet4(l4_rn, size=l3_rn.shape[2:])
+            path_3 = dpt.scratch.refinenet3(path_4, l3_rn, size=l2_rn.shape[2:])
+            path_2 = dpt.scratch.refinenet2(path_3, l2_rn, size=l1_rn.shape[2:])
+            path_1 = dpt.scratch.refinenet1(path_2, l1_rn)
+
+            out = dpt.scratch.output_conv1(path_1)
+            out = F.interpolate(out, (int(patch_h * patch_size), int(patch_w * patch_size)), mode="bilinear", align_corners=True)
+            rel_depth = F.relu(dpt.scratch.output_conv2(out))  # (B, 1, th, tw)
+
+        h8, w8 = max(1, h // 8), max(1, w // 8)
+        h16, w16 = max(1, h // 16), max(1, w // 16)
+        h32, w32 = max(1, h // 32), max(1, w // 32)
+        return {
+            "teacher_mono_disp": F.interpolate(rel_depth.float(), size=(h, w), mode="bilinear", align_corners=False).clamp(min=0.0),
+            "teacher_dpt_f8": F.interpolate(path_2.float(), size=(h8, w8), mode="bilinear", align_corners=False),
+            "teacher_dpt_f16": F.interpolate(path_3.float(), size=(h16, w16), mode="bilinear", align_corners=False),
+            "teacher_dino_f32": F.interpolate(dino_tokens.float(), size=(h32, w32), mode="bilinear", align_corners=False),
+        }
