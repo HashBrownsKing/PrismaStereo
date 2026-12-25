@@ -43,6 +43,11 @@ def get_public_fs_cache_relpath(subset: str, left_rel: str) -> Path:
     return Path("public") / f"{subset}__{slug}.npy"
 
 
+def get_mb14_fs_cache_relpath(scene: str, right_name: str) -> Path:
+    """Deterministic cache relative path for leak-free Middlebury-2014 train pairs."""
+    return Path("mb14") / f"{scene}__{Path(right_name).stem}.npy"
+
+
 def prepare_booster_cache(
     booster_balanced_dir: str | Path,
     cache_dir: str | Path,
@@ -476,8 +481,10 @@ class Middlebury2014ExtraDataset(Dataset):
         cache_dir: str | Path,
         augmentor: Optional[Callable] = None,
         repeat: int = 1,
+        fs_cache_dir: Optional[str | Path] = None,
     ) -> None:
         self.augmentor = augmentor
+        self.fs_cache_root = Path(fs_cache_dir) if fs_cache_dir else None
         self.samples: List[Dict[str, Any]] = []
         root = Path(cache_dir)
         if not root.exists():
@@ -495,7 +502,21 @@ class Middlebury2014ExtraDataset(Dataset):
             for r_name in ("im1.png", "im1E.png", "im1L.png"):
                 im1_p = scene_dir / r_name
                 if im1_p.exists():
-                    self.samples.append({"scene": scene_dir.name, "left": im0_p, "right": im1_p, "disp": disp_p})
+                    fs_p = (
+                        self.fs_cache_root / get_mb14_fs_cache_relpath(scene_dir.name, r_name)
+                        if self.fs_cache_root is not None
+                        else None
+                    )
+                    self.samples.append(
+                        {
+                            "scene": scene_dir.name,
+                            "right_name": r_name,
+                            "left": im0_p,
+                            "right": im1_p,
+                            "disp": disp_p,
+                            "fs_disp": fs_p,
+                        }
+                    )
 
         if repeat > 1 and self.samples:
             self.samples = self.samples * repeat
@@ -508,6 +529,53 @@ class Middlebury2014ExtraDataset(Dataset):
         left_u8 = read_rgb_uint8(s["left"])
         right_u8 = read_rgb_uint8(s["right"])
         disp = np.load(s["disp"]).astype(np.float32)
+
+        fs_disp = None
+        if s["fs_disp"] is not None and s["fs_disp"].exists():
+            fs_disp = np.load(s["fs_disp"]).astype(np.float32)
+
+        if self.augmentor is not None:
+            return self.augmentor(left_u8, right_u8, disp, None, fs_teacher_disp=fs_disp)
+        return {
+            "left": torch.from_numpy((left_u8.astype(np.float32) / 255.0).transpose(2, 0, 1).copy()),
+            "right": torch.from_numpy((right_u8.astype(np.float32) / 255.0).transpose(2, 0, 1).copy()),
+            "disp_gt": torch.from_numpy(disp[None, ...].copy()),
+        }
+
+
+class CREStereoDataset(Dataset):
+    """Photorealistic CREStereo synthetic stereo loader (`*_left.jpg`, `*_right.jpg`, `*_left.disp.png` / 32.0)."""
+
+    def __init__(self, crestereo_root: str | Path, augmentor: Optional[Callable] = None) -> None:
+        self.augmentor = augmentor
+        self.samples: List[Tuple[Path, Path, Path]] = []
+        root = Path(crestereo_root)
+        if not root.exists():
+            return
+
+        for dirpath, _dirnames, filenames in os.walk(root):
+            dp = Path(dirpath)
+            fset = set(filenames)
+            for fname in sorted(filenames):
+                if not fname.endswith("_left.jpg"):
+                    continue
+                stem = fname[: -len("_left.jpg")]
+                r_name = f"{stem}_right.jpg"
+                d_name = f"{stem}_left.disp.png"
+                if r_name in fset and d_name in fset:
+                    self.samples.append((dp / fname, dp / r_name, dp / d_name))
+
+    def __len__(self) -> int:
+        return len(self.samples)
+
+    def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
+        l_p, r_p, d_p = self.samples[idx]
+        left_u8 = read_rgb_uint8(l_p)
+        right_u8 = read_rgb_uint8(r_p)
+        with Image.open(d_p) as im:
+            disp = np.array(im, dtype=np.float32) / 32.0
+        disp[~np.isfinite(disp)] = 0.0
+        disp[disp < 0.0] = 0.0
         if self.augmentor is not None:
             return self.augmentor(left_u8, right_u8, disp, None)
         return {

@@ -66,6 +66,7 @@ class StereoAugmentor:
         p_erasing: float = 0.40,
         scale_x_range: Tuple[float, float] = (0.82, 1.15),
         scale_y_range: Tuple[float, float] = (0.88, 1.15),
+        unlabeled_tom_ignore: bool = False,
     ) -> None:
         self.crop_h = crop_h
         self.crop_w = crop_w
@@ -83,6 +84,7 @@ class StereoAugmentor:
         self.p_erasing = p_erasing
         self.scale_x_range = scale_x_range
         self.scale_y_range = scale_y_range
+        self.unlabeled_tom_ignore = unlabeled_tom_ignore
 
     @staticmethod
     def _photometric_jitter(img_f: np.ndarray) -> np.ndarray:
@@ -142,7 +144,7 @@ class StereoAugmentor:
             spec_mask = np.maximum(spec_mask, (blob_l > 0.35).astype(np.float32))
 
         if tom_mask is not None:
-            tom_mask = np.where((spec_mask > 0.5) & (tom_mask == 0), 1, tom_mask)
+            tom_mask = np.where((spec_mask > 0.5) & ((tom_mask == 0) | (tom_mask == -100)), 1, tom_mask)
         return left_f, right_f, spec_mask, tom_mask
 
     def _inject_transparent_pane(
@@ -505,6 +507,9 @@ class StereoAugmentor:
         disp = disp[y0 : y0 + ch, x0 : x0 + cw]
         if tom_mask is not None:
             tom_mask = tom_mask[y0 : y0 + ch, x0 : x0 + cw]
+        elif self.unlabeled_tom_ignore:
+            # Strict ignore_index (-100) for unlabeled datasets (prevents false Class-0 poisoning on indoor glass/mirrors!)
+            tom_mask = np.full((ch, cw), -100, dtype=np.int64)
         else:
             tom_mask = np.zeros((ch, cw), dtype=np.int64)
         if fs_teacher_disp is not None:

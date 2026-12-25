@@ -1,4 +1,4 @@
-"""Offline Frozen Depth Anything V2 ViT-S Privileged Monocular Teacher for Zero-Inference-Cost Distillation."""
+"""Offline Frozen Depth Anything V2 (ViT-L or ViT-S) Privileged Monocular Teacher for Zero-Inference-Cost Distillation."""
 
 from __future__ import annotations
 
@@ -14,7 +14,12 @@ import torch.nn.functional as F
 
 
 class PrivilegedMonoTeacher(nn.Module):
-    """Loads local Depth Anything V2 ViT-S checkpoint completely offline for training-time distillation."""
+    """Loads local Depth Anything V2 (ViT-L or ViT-S) completely offline for training-time distillation.
+
+    Supports extracting DepthAnything-ViT-L (335M, 1024-dim DINOv2-L + 256-dim DPT-L) directly from
+    the local FoundationStereo checkpoint (`feature.dino.depth_anything.*`) and caching it in BF16/FP16
+    for instant startup and tiny (~0.67 GB) GPU VRAM footprint.
+    """
 
     def __init__(
         self,
@@ -22,19 +27,23 @@ class PrivilegedMonoTeacher(nn.Module):
         fs_code_dir: str | Path,
         local_dinov2_repo: str | Path,
         device: torch.device,
+        encoder: str = "vits",
+        fs_ckpt_path: Optional[str | Path] = None,
+        vitl_cache_path: Optional[str | Path] = None,
     ) -> None:
         super().__init__()
         self.device = device
         self.enabled = False
+        self.encoder = encoder.lower()
+        self.dpt_dim = 256 if self.encoder == "vitl" else 64
+        self.dino_dim = 1024 if self.encoder == "vitl" else 384
         self.model: Optional[nn.Module] = None
 
-        ckpt = Path(ckpt_path)
         fs_dir = Path(fs_code_dir)
         dino_dir = Path(local_dinov2_repo)
-        if not (ckpt.exists() and fs_dir.exists() and dino_dir.exists()):
+        if not (fs_dir.exists() and dino_dir.exists()):
             print(
-                f"[Teacher] Disabled (missing local paths): ckpt={ckpt.exists()}, "
-                f"fs_dir={fs_dir.exists()}, dinov2={dino_dir.exists()}"
+                f"[Teacher] Disabled (missing local dirs): fs_dir={fs_dir.exists()}, dinov2={dino_dir.exists()}"
             )
             return
 
@@ -53,7 +62,6 @@ class PrivilegedMonoTeacher(nn.Module):
                 except Exception:
                     pass
 
-        # Patch torch.hub.load temporarily to force offline local DINOv2 loading
         orig_hub_load = torch.hub.load
 
         def _local_hub_load(repo_or_dir, model_name, *args, **kwargs):
@@ -67,23 +75,74 @@ class PrivilegedMonoTeacher(nn.Module):
             torch.hub.load = _local_hub_load
             from depth_anything.dpt import DepthAnything
 
-            cfg = {
-                "encoder": "vits",
-                "features": 64,
-                "out_channels": [48, 96, 192, 384],
-                "use_bn": False,
-                "use_clstoken": False,
-                "pretrained_dino": False,
-            }
+            state = None
+            loaded_src = ""
+            if self.encoder == "vitl":
+                cache_p = Path(vitl_cache_path) if vitl_cache_path else None
+                if cache_p is not None and cache_p.exists():
+                    state = torch.load(str(cache_p), map_location="cpu", weights_only=False)
+                    loaded_src = str(cache_p)
+                elif fs_ckpt_path is not None and Path(fs_ckpt_path).exists():
+                    raw_fs = torch.load(str(fs_ckpt_path), map_location="cpu", weights_only=False)
+                    sd_fs = raw_fs.get("model", raw_fs)
+                    prefix = "feature.dino.depth_anything."
+                    extracted = {k[len(prefix) :]: v for k, v in sd_fs.items() if k.startswith(prefix)}
+                    if extracted:
+                        state = extracted
+                        loaded_src = f"{fs_ckpt_path} (extracted DepthAnything-ViT-L)"
+                        if cache_p is not None:
+                            cache_p.parent.mkdir(parents=True, exist_ok=True)
+                            fp16_sd = {k: (v.half() if v.is_floating_point() else v) for k, v in extracted.items()}
+                            torch.save(fp16_sd, str(cache_p))
+                            print(f"[Teacher] Cached standalone DepthAnything-ViT-L weights at {cache_p}", flush=True)
+                if state is None:
+                    print("[Teacher] ViT-L checkpoint not found; falling back to ViT-S.", flush=True)
+                    self.encoder = "vits"
+                    self.dpt_dim = 64
+                    self.dino_dim = 384
+
+            if self.encoder == "vitl":
+                cfg = {
+                    "encoder": "vitl",
+                    "features": 256,
+                    "out_channels": [256, 512, 1024, 1024],
+                    "use_bn": False,
+                    "use_clstoken": False,
+                    "pretrained_dino": False,
+                }
+            else:
+                ckpt = Path(ckpt_path)
+                if not ckpt.exists():
+                    print(f"[Teacher] Disabled (missing ckpt): {ckpt}")
+                    return
+                state = torch.load(str(ckpt), map_location="cpu", weights_only=False)
+                loaded_src = str(ckpt)
+                cfg = {
+                    "encoder": "vits",
+                    "features": 64,
+                    "out_channels": [48, 96, 192, 384],
+                    "use_bn": False,
+                    "use_clstoken": False,
+                    "pretrained_dino": False,
+                }
+
             teacher = DepthAnything(cfg)
-            state = torch.load(str(ckpt), map_location="cpu")
             teacher.load_state_dict(state, strict=True)
             teacher.eval()
             for p in teacher.parameters():
                 p.requires_grad_(False)
-            self.model = teacher.to(device)
+            # Store large ViT-L weights in BF16 on CUDA (~0.67 GB VRAM instead of 1.34 GB)
+            if device.type == "cuda" and self.encoder == "vitl" and torch.cuda.is_bf16_supported():
+                teacher = teacher.to(device=device, dtype=torch.bfloat16)
+            else:
+                teacher = teacher.to(device)
+            self.model = teacher
             self.enabled = True
-            print(f"[Teacher] Loaded frozen Depth Anything V2 ViT-S offline from {ckpt}")
+            print(
+                f"[Teacher] Loaded frozen Depth Anything V2 ({self.encoder.upper()}, "
+                f"dpt_dim={self.dpt_dim}, dino_dim={self.dino_dim}) offline from {loaded_src}",
+                flush=True,
+            )
         except Exception as exc:
             print(f"[Teacher] Warning: failed to initialize Depth Anything V2 teacher ({exc}); continuing without it.")
             self.model = None
@@ -105,7 +164,6 @@ class PrivilegedMonoTeacher(nn.Module):
             return None
 
         _, _, h, w = left_rgb_01.shape
-        # DINOv2 patch size is 14 -> resize to nearest multiple of 14 (capped around 518 on short side)
         th = max(14, int(math.ceil(h / 14.0)) * 14)
         tw = max(14, int(math.ceil(w / 14.0)) * 14)
 
@@ -114,7 +172,7 @@ class PrivilegedMonoTeacher(nn.Module):
 
         use_amp = left_rgb_01.is_cuda
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
-            rel_depth = self.model(x)  # (B, th, tw)
+            rel_depth = self.model(x)
         if rel_depth.dim() == 3:
             rel_depth = rel_depth.unsqueeze(1)
         rel_depth = F.interpolate(rel_depth.float(), size=(h, w), mode="bilinear", align_corners=False)
@@ -122,10 +180,7 @@ class PrivilegedMonoTeacher(nn.Module):
 
     @torch.no_grad()
     def infer_rich(self, left_rgb_01: torch.Tensor) -> Optional[Dict[str, torch.Tensor]]:
-        """Single-pass extraction of relative depth + multi-scale DPT (1/8, 1/16) & DINOv2 (1/32) features.
-
-        Runs strictly on the already-loaded frozen Depth Anything V2 ViT-S (zero extra GPU parameters).
-        """
+        """Single-pass extraction of relative depth + multi-scale DPT (1/8, 1/16) & DINOv2 (1/32) features."""
         if not self.enabled or self.model is None:
             return None
 
@@ -142,11 +197,9 @@ class PrivilegedMonoTeacher(nn.Module):
             patch_size = self.model.pretrained.patch_size
             patch_h, patch_w = th // patch_size, tw // patch_size
 
-            # Semantic DINOv2 ViT-S final-layer patch tokens: (B, 384, patch_h, patch_w)
             last_tokens = vit_feats[-1][0]
             dino_tokens = last_tokens.permute(0, 2, 1).reshape(x.shape[0], last_tokens.shape[-1], patch_h, patch_w)
 
-            # Run DPT head once to recover both multi-scale fused features (path_2, path_3) and exact rel_depth
             dpt = self.model.depth_head
             proj_layers = []
             for i, feat in enumerate(vit_feats):
@@ -171,7 +224,7 @@ class PrivilegedMonoTeacher(nn.Module):
 
             out = dpt.scratch.output_conv1(path_1)
             out = F.interpolate(out, (int(patch_h * patch_size), int(patch_w * patch_size)), mode="bilinear", align_corners=True)
-            rel_depth = F.relu(dpt.scratch.output_conv2(out))  # (B, 1, th, tw)
+            rel_depth = F.relu(dpt.scratch.output_conv2(out))
 
         h8, w8 = max(1, h // 8), max(1, w // 8)
         h16, w16 = max(1, h // 16), max(1, w // 16)

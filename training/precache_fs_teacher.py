@@ -29,9 +29,12 @@ if str(ROOT) not in sys.path:
 
 from training.datasets import (
     BOOSTER_VAL_SCENES,
+    MIDDLEBURY14_VAL_FORBIDDEN,
     BoosterCachedDataset,
+    Middlebury2014ExtraDataset,
     PublicLiteDataset,
     get_booster_fs_cache_relpath,
+    get_mb14_fs_cache_relpath,
     get_public_fs_cache_relpath,
 )
 
@@ -132,6 +135,7 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Pre-cache FoundationStereo-374.5M dense disparity for training sets")
     p.add_argument("--booster_cache", type=str, default="/mnt/sda1/liushubin/datasets/booster_cache")
     p.add_argument("--public_lite_json", type=str, default="/mnt/sda1/liushubin/ffs_remote/data_public_lite/dataset_index.json")
+    p.add_argument("--mb14_cache", type=str, default="/mnt/sda1/liushubin/datasets/middlebury14_train_cache")
     p.add_argument("--out_dir", type=str, default="/mnt/sda1/liushubin/datasets/fs374_teacher_cache")
     p.add_argument("--fs_code_dir", type=str, default="/mnt/sda1/zhangtianxin/code/FoundationStereo")
     p.add_argument("--fs_ckpt_dir", type=str, default="/mnt/sda1/zhangtianxin/code/FoundationStereo/pretrained_models/23-51-11")
@@ -151,10 +155,19 @@ def main() -> int:
     public_tr = PublicLiteDataset(
         args.public_lite_json, subsets=("kitti15", "middlebury_q", "eth3d"), split="train", augmentor=None
     )
+    mb14_tr = (
+        Middlebury2014ExtraDataset(args.mb14_cache, augmentor=None)
+        if (args.mb14_cache and Path(args.mb14_cache).exists())
+        else None
+    )
 
-    # Strict validation-leakage assertion
+    # Strict validation-leakage assertions
     for s in booster_tr.samples:
         assert s["scene"] not in BOOSTER_VAL_SCENES, f"Leakage detected: {s['scene']}"
+    if mb14_tr is not None:
+        for s in mb14_tr.samples:
+            for forbidden in MIDDLEBURY14_VAL_FORBIDDEN:
+                assert forbidden.lower() not in s["scene"].lower(), f"Leakage detected: {s['scene']}"
 
     tasks = []
     for idx, s in enumerate(booster_tr.samples):
@@ -163,15 +176,20 @@ def main() -> int:
     for idx, s in enumerate(public_tr.samples):
         rel = get_public_fs_cache_relpath(s["subset"], s["left_rel"])
         tasks.append((s["subset"], idx, public_tr, out_dir / rel))
+    if mb14_tr is not None:
+        for idx, s in enumerate(mb14_tr.samples):
+            rel = get_mb14_fs_cache_relpath(s["scene"], s["right_name"])
+            tasks.append(("mb14", idx, mb14_tr, out_dir / rel))
 
     missing = [t for t in tasks if not t[3].exists()]
     if ready_file.exists() and len(missing) == 0:
         print(f"[FS-Cache] Already complete ({len(tasks)} train pairs) at {out_dir}", flush=True)
         return 0
 
+    n_mb14 = len(mb14_tr) if mb14_tr is not None else 0
     print(
-        f"[FS-Cache] Total train pairs={len(tasks)} (Booster={len(booster_tr)}, PublicLite={len(public_tr)}) | "
-        f"Missing={len(missing)} | iters={args.iters}",
+        f"[FS-Cache] Total train pairs={len(tasks)} (Booster={len(booster_tr)}, PublicLite={len(public_tr)}, "
+        f"MB14={n_mb14}) | Missing={len(missing)} | iters={args.iters}",
         flush=True,
     )
 
@@ -226,6 +244,7 @@ def main() -> int:
         "total_train_pairs": len(tasks),
         "booster_train_pairs": len(booster_tr),
         "public_train_pairs": len(public_tr),
+        "mb14_train_pairs": n_mb14,
         "newly_generated": generated,
         "iters": args.iters,
         "max_disp": args.max_disp,
