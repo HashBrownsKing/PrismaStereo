@@ -28,6 +28,7 @@
 | **V3 (主推基线)** | `v3_planar_scan_mirror` | `2.219M` / `2.066M` | `7.93` | `23.78` | `22.79` | + 轻量单目法向/ToM + 中心化 WLS + `BGPS` | **已完成 70 Epochs（Exp-01 基线）** |
 | **V3.1 (SOTA 精度迭代)** | `v3_1_sota_planar_gru` | `4.792M` / `4.515M` | `46.78` | `140.34` | `134.49` | + 4尺度 FPN(`1/32`) + `CEPA` + `MSCA` + 双模无偏 `RTD-Head` + 分块 WLS + `BGPS-v2` 朗伯旁路 + 4步 `MP-GRU` + `FS-374M` 稠密蒸馏 | **已完成 60 Epochs（Exp-02 当前最优）** |
 | **V3.2 (DINOv2 蒸馏 + BGPS-v3)** | `v3_2_dino_border_planar_gru` | `4.937M` / `4.544M` | `48.65` | `145.94` | `139.86` | + 零推理成本多尺度 DINOv2/DPT 特征与空间亲和度蒸馏 + 边界锚点屏蔽齐次扫描 `BGPS-v3` + 单次张量化 `MP-GRU-v2` + `1/2` 尺度边缘细化上采样 + 暗玻璃/触边镜物理合成 + 零泄漏 Middlebury-14 扩增 | **已完成 56 Epochs（Exp-03 · 通用/镜面多项新高）** |
+| **V3.3 (全面冲榜 SOTA 版)** | `v3_3_dinov3_25d_halfcorr` | `15.148M` / **`14.791M`** | `69.95` | `209.84` | `201.10` | + 1.689B 图预训练 **DINOv3 ConvNeXt-Tiny (Stages 0–2)** + `DMP-Stem` 双分支骨干 + 视差平移等变 **Factorized 2.5D 代价聚合**（零 `Conv3d`）+ 显式 **`1/2` 尺度立体特征相关性查找**（镜面屏蔽）+ **`tom_mask=-100` 根因修复** + Charbonnier 亚像素/边缘梯度损失 + **Model EMA** + 冻结 **DepthAnything-ViT-L (`256/1024`)** 蒸馏 + 460 对全量 `FS-374M` 非镜面软蒸馏 + Stage 4 (`416×768`) 高清微调 | **训练中（Exp-04 · 3090 GPU 0 60 Epochs）** |
 | **V4-Pro** | `v4_pro_evidential_refiner` | `3.433M` / `3.206M` | `12.07` | `36.21` | `34.71` | + `CEPA` 极线注意力 + 1 步 NIG 细化 | 待训练 |
 
 ---
@@ -118,6 +119,7 @@
 | `Exp-02` | **`V3.1` 综合最优部署权重 (`best_deploy`, S3 Ep27)**（4尺度 FPN + `CEPA` + `MSCA` + 双模无偏 `RTD` + 分块 WLS + `BGPS-v2` 朗伯旁路 + 4步 `MP-GRU` + `FS-374M` 稀疏补全） | 离线 `FS-374M` 缓存 + 热启动 Stage 1→2→3 (60 Ep, 22.3h) | **`2.618`** | `16.73%` | **`4.531`** | `27.38%` | `1.339` | **`0.805` / `2.99%`** 🏆 | `0.497` / `12.30%` | **`0.955`** / `12.96%` | **已完成 · 综合最优** |
 | `Exp-02` | `V3.1` 同次训练普通场景最优 (`best_general`, S3 Ep16) / 终轮 (`latest`, S3 Ep30) | 同上（FP32 实测） | **`2.565`** (`S3E30`) | **`16.29%`** | `4.549` (`S2E17: 4.150`) | **`26.59%`** | **`1.240`** (`S3E30`) | `0.813` (`Ep09: 2.91%`) | **`0.443` / `8.45%`** (`gen`) | `1.243` (`S3E16 BF16: 0.901`) | 已完成 · 专项参考 |
 | `Exp-03` | **`V3.2` DINOv2+DPT 特征亲和度蒸馏 + `BGPS-v3` + 张量化 `MP-GRU-v2` + `1/2` 尺度边缘细化** (`best_deploy` S3E10 / `best_general` S3E20 / `latest` S3E30) | `V3.1 best_tom` 99.0% 热启动 + 离线 `FS-374M` + 零泄漏 Middlebury-14 (66 对) + Stage 1→2→3 (56 Ep, 20.7h) | `2.823` (`gen: 2.778`, `E29: 2.717`) | `16.89%` (`gen: 15.97%`) | `4.640` (`S2E06: 4.283`) | **`25.91%`** (`E11: 25.46%`) | `1.609` (`gen: 1.251`) | **`0.796 / 2.88%`** (`E17/18: 0.778 / 2.63%` 🏆) | **`0.448 / 9.75%`** (`E11: 0.433 / 7.77%`) | **`0.828 / 9.71%`** (`E01: 0.699 / 8.38%` 🏆) | **已完成（KITTI/MB-Q/Cat3/Bedroom/TV/Bottles1 新高）** |
+| `Exp-04` | **`V3.3` DINOv3 ConvNeXt-Tiny (`14.79M` 部署) + Factorized 2.5D 代价聚合 + `1/2` 尺度显式相关性查找 + `tom_mask=-100` 修复 + Charbonnier + EMA + `DepthAnything-ViT-L` 蒸馏** | DINOv3 LVD-1689M 预训练 + 460 对 `FS-374M` 缓存（含 MB-14 66 对）+ 4 阶段 (`S1-3 320×736 + S4 HR 416×768`, 60 Ep) | 待收敛 | 待收敛 | 待收敛 | 待收敛 | 待收敛 | 待收敛 | 待收敛 | 待收敛 | **训练中（3090 GPU 0 `prisma_v3_3`）** |
 
 ---
 
@@ -358,3 +360,22 @@
    - 实测检测器统计：`ToM Recall` 从 `V3.1` 的 **`88.00%`（IoU `65.63%`，`mean p_tom=0.764`）** 断崖塌陷至 **`33.19%`（IoU `29.44%`，`mean p_tom=0.457`）**！
    - **代码级根因**：`training/augmentations.py` 在 `tom_mask=None` 时默认填充全 `0`（朗伯类）。`V3.2` 新增的 66 对 `Middlebury-2014` 真实室内图（视觉分布极似 Booster 室内场景，且含大量真实反光/玻璃表面）以及 7,412 对 `KITTI/ETH3D/VKITTI2/SceneFlow` 全部被当作“绝对朗伯（`Class 0`）”施加了 `loss_tom (w=0.30)` 交叉熵惩罚，直接压垮了 `tom_head` 在室内未见场景（尤其是 `Oven2` 暗玻璃）的触发概率，导致 `DualMode RTD` 与 `BGPS-v3` 在 `Oven2` 失活！
    - **直接修复（`V3.3 / V4-SOTA` 首要项）**：所有无真实材质标注的数据集默认填充 `tom_mask = -100`（`ignore_index`），仅对 Booster 真实标注与在线物理合成区域监督 `loss_tom`，立即可恢复 `90%+` 召回率并释放 `BGPS-v3` 与暗玻璃合成的全部威力。
+
+---
+
+### [Exp-04] `PrismaStereo-V3.3` 全面冲榜 SOTA 版（DINOv3 + Factorized 2.5D + `1/2` 立体相关性 + `tom_mask=-100` + EMA + ViT-L 蒸馏 · 启动台账）
+- **版本目录与脚本**：[versions/v3_3_dinov3_25d_halfcorr/](file:///d:/StereoMatching/versions/v3_3_dinov3_25d_halfcorr)、[training/run_v3_3_3090.sh](file:///d:/StereoMatching/training/run_v3_3_3090.sh)（完全隔离于 `v1..v4`、`v3_1`、`v3_2`）。
+- **全面对标目标（同口径冲击 `FoundationStereo 374.5M` & 全面超越 `Fast-FoundationStereo 17.66M`）**：
+  - **P0 修复与收敛升级**：无标注数据集（`Middlebury-14 / KITTI / ETH3D / VKITTI2 / SceneFlow`）严格填充 `tom_mask = -100`（配合高置信朗伯微弱保护项防误报）彻底修复 `ToM Recall`；全局切换 **Charbonnier ($\epsilon=10^{-3}$) + 边缘加权亚像素梯度损失**；引入 **Model EMA (`decay=0.999`)** 同步评估 raw/EMA 并收敛最优权重。
+  - **P1 亿级预训练双分支骨干与几何匹配跃迁**：纯 PyTorch 零 `timm` 依赖实现 Meta **DINOv3 ConvNeXt-Tiny (`LVD-1689M`, 1.689B 图预训练，Stages 0–2 12.35M)**（实测与 `timm` 逐像素最大误差 **`0.000e+00`**），与 `DMP-Stem` (SUV + Riesz 相位) 双分支融合并采用 `0.25×` 分层学习率；升级为严格视差轴平移等变的纯 2D **Factorized 2.5D 代价聚合器**（零 `Conv3d`，单元测视差平移等变误差 **`0.000e+00`**）；在 `HalfScaleCorrUpsampler` 中引入单次向量化 **`1/2` 尺度立体特征相关性查找**（`radius=2`, 5 偏移 × 4 组 + 镜面屏蔽，实测镜面屏蔽比 **`43.3×`**）。
+  - **P2 教师蒸馏与高清微调**：从本地 `FoundationStereo` 权重离线提取并冻结 **DepthAnything-ViT-L (`335M`, `dpt_dim=256`, `dino_dim=1024`)** 做多尺度特征/空间亲和度蒸馏（部署剥离零成本）；将离线 `FS-374.5M` 稠密缓存扩展至 **460 对零泄漏训练集**（新增全部 66 对 `Middlebury-2014`），并在非镜面区叠加软蒸馏；4 阶段共 `60 Epochs`（`S1=6, S2=18, S3=26` @ `320×736`, `BS=3×6`；`S4=10` HR @ `416×768`, `BS=2×8`）。
+- **部署体积、验证结果与 RTX 3090 实测速度（`switch_to_deploy()`, FP16）**：
+  - **参数量与等价性**：`15.148M` 训练 / **`14.791M` 部署**（严控 `< 15.0M`，小于 `Fast-FS 17.66M`，仅为 `FS-374M` 的 `1/25.3`）；`switch_to_deploy()` 最大融合误差 **`4.58e-05`**，FP16 损失无溢出，`320×736 / 540×960 / 375×1242` 全通过。
+  - **GFLOPs（部署态）**：`256×320 = 69.95`、`384×640 = 209.84`、`320×736 = 201.10`。
+  - **RTX 3090 实测延迟 / FPS（FP16 部署态，GPU 0）**：
+    - `256×320`：Eager `48.05 ms (20.8 FPS)` | **CUDAGraph `11.55 ms (86.6 FPS)`**
+    - `384×640`：Eager `49.49 ms (20.2 FPS)` | **CUDAGraph `25.51 ms (39.2 FPS)`**（比 `Fast-FS 50.4 ms` 快 **`2.0×`**，比 `FS-374M 443.4 ms` 快 **`17.4×`**）
+    - `320×736`：Eager `49.26 ms (20.3 FPS)` | **CUDAGraph `24.80 ms (40.3 FPS)`**
+    - `752×1028`：Eager `79.64 ms (12.6 FPS)` | **CUDAGraph `77.49 ms (12.9 FPS)`**（比 `Fast-FS 124.7 ms` 快 **`1.6×`**，比 `FS-374M 1229.1 ms` 快 **`15.9×`**）
+  - **GPU Smoke Test 实测峰值显存**：`320×736 (BS=4)` = `13.79 GB`；`416×768 HR (BS=2)` = `8.97 GB`（正式训练采用 `BS=3×6` 与 `BS=2×8`，在 GPU 0 保留充足显存余量）。
+- **远端训练监控**：3090 GPU 0 `tmux` 会话 `prisma_v3_3`，日志 `/mnt/sda1/liushubin/PrismaStereo/logs/v3_3_train.log`，权重 `/mnt/sda1/liushubin/PrismaStereo/checkpoints/v3_3/`。

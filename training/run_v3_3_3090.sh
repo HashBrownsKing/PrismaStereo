@@ -41,14 +41,14 @@ ls -lh "${DINOV3_CKPT}"
     --dinov2_repo "${TORCH_HOME}/hub/facebookresearch_dinov2_main" \
     --iters 24
 
-echo "[Step 2/3] Running 4-step GPU smoke test for PrismaStereo-V3.3 (BS=4 @ 320x736)..."
+echo "[Step 2/3] Running 4-step GPU smoke test for PrismaStereo-V3.3 (BS=3 @ 320x736)..."
 "${PYTHON}" -u "${REPO_DIR}/training/train.py" \
     --version v3_3 \
     --stage smoke_test \
     --max_disp 192 \
     --crop_h 320 \
     --crop_w 736 \
-    --batch_size 4 \
+    --batch_size 3 \
     --grad_accum 1 \
     --num_workers 2 \
     --data_root "${DATA_ROOT}" \
@@ -62,15 +62,15 @@ echo "[Step 2/3] Running 4-step GPU smoke test for PrismaStereo-V3.3 (BS=4 @ 320
     --save_dir "${REPO_DIR}/checkpoints/v3_3" \
     --dinov2_repo "${TORCH_HOME}/hub/facebookresearch_dinov2_main"
 
-echo "[Step 3/3] Launching full 4-Stage PrismaStereo-V3.3 Training (60 Epochs, EMA + BF16 AMP, S1-S3 320x736 + S4 HR 416x768)..."
+echo "[Step 3/3] Launching full 4-Stage PrismaStereo-V3.3 Training (60 Epochs, EMA + BF16 AMP, S1-S3 BS=3x6 @ 320x736 + S4 HR BS=2x8 @ 416x768)..."
 "${PYTHON}" -u "${REPO_DIR}/training/train.py" \
     --version v3_3 \
     --stage all \
     --max_disp 192 \
     --crop_h 320 \
     --crop_w 736 \
-    --batch_size 4 \
-    --grad_accum 4 \
+    --batch_size 3 \
+    --grad_accum 6 \
     --hr_crop_h 416 \
     --hr_crop_w 768 \
     --hr_batch_size 2 \
